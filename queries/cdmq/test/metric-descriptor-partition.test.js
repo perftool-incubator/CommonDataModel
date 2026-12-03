@@ -434,22 +434,31 @@ test('reports a malformed descriptor response without a reading-key exception', 
 
 test('returns a structured error instead of dereferencing a failed transport result', async () => {
   const originalFetch = global.fetch;
-  global.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+  global.fetch = async () => ({
+    ok: false,
+    status: 503,
+    text: async () => JSON.stringify({ error: { type: 'cluster_not_available', reason: 'OpenSearch is unavailable' } })
+  });
   try {
-    const responses = await cdm.esJsonArrRequest(
-      {
-        host: 'opensearch.example',
-        ver: 'v10dev',
-        indices: { v10dev: ['cdm-v10dev-metric_desc@*'] }
-      },
-      'metric_desc',
-      '/_msearch',
-      ['{}', '{"query":{"match_all":{}}}'],
-      '@*'
+    await assert.rejects(
+      cdm.esJsonArrRequest(
+        {
+          host: 'opensearch.example',
+          ver: 'v10dev',
+          indices: { v10dev: ['cdm-v10dev-metric_desc@*'] }
+        },
+        'metric_desc',
+        '/_msearch',
+        ['{}', '{"query":{"match_all":{}}}'],
+        '@*'
+      ),
+      (error) => {
+        assert.equal(error.code, 'OPENSEARCH_TRANSPORT');
+        assert.equal(error.httpStatus, 503);
+        assert.equal(error.details.outerStatus, 503);
+        return true;
+      }
     );
-    assert.equal(responses.length, 1);
-    assert.equal(responses[0].error.type, 'cdm_transport_error');
-    assert.equal(responses[0].status, 502);
   } finally {
     global.fetch = originalFetch;
   }
