@@ -661,3 +661,39 @@ test('mSearch can return a deliberately capped page instead of failing on trunca
     }
   );
 });
+
+test('mSearch omits an explicit null sort and falls back for a null size', async () => {
+  const queries = [];
+  await withFetch(
+    async (url, options) => {
+      queries.push(parseNdjson(options.body)[0].query);
+      return response(200, {
+        responses: [
+          {
+            hits: {
+              total: { value: 1, relation: 'eq' },
+              hits: [{ _source: { iteration: { 'primary-period': 'measurement' } } }]
+            }
+          }
+        ]
+      });
+    },
+    () =>
+      cdm.mSearch(
+        instance,
+        'iteration',
+        '@*',
+        ['iteration.iteration-uuid'],
+        [['iteration-1']],
+        'iteration.primary-period',
+        null,
+        null,
+        null
+      )
+  );
+
+  assert.equal(queries.length, 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(queries[0], 'sort'), false);
+  assert.equal(typeof queries[0].size, 'number');
+  assert.ok(queries[0].size > 0);
+});

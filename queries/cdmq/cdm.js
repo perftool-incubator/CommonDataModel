@@ -59,6 +59,12 @@ function isDefined(value) {
   return typeof value !== 'undefined';
 }
 
+// OpenSearch rejects JSON null for request fields such as size/sort, so
+// request construction must treat null the same as an omitted value.
+function isPresent(value) {
+  return value !== undefined && value !== null;
+}
+
 function isUndefined(value) {
   return typeof value === 'undefined';
 }
@@ -1334,21 +1340,21 @@ mSearch = async function (
       termObj.term[termKeys[x]] = values[x][i];
       req['query']['bool']['filter'].push(termObj);
 
-      if (isDefined(size)) {
+      if (isPresent(size)) {
         req.size = size;
       } else {
         req.size = bigQuerySize;
       }
 
-      if (isDefined(sort)) req.sort = sort;
+      if (isPresent(sort)) req.sort = sort;
     }
     if (Array.isArray(extraFiltersByQuery) && extraFiltersByQuery[i]) {
       req.query.bool.filter.push(extraFiltersByQuery[i]);
     }
     // When no term filters were added, set size/sort outside the loop
     if (termKeys.length === 0) {
-      req.size = isDefined(size) ? size : bigQuerySize;
-      if (isDefined(sort)) req.sort = sort;
+      req.size = isPresent(size) ? size : bigQuerySize;
+      if (isPresent(sort)) req.sort = sort;
     }
     // aggs is not an array, and is used the same for all queries
     if (hasAggregations) {
