@@ -1018,6 +1018,14 @@ async function fetchOpenSearchEnvelope(instance, req) {
   try {
     text = await response.text();
   } catch (error) {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw createOpenSearchError(
+        OPENSEARCH_SEARCH_TIMEOUT,
+        'OpenSearch response timed out after ' + req.timeoutMs + 'ms',
+        { type: 'request_timeout', reason: error.message, outerStatus: response.status },
+        { httpStatus: 504, retryable: false }
+      );
+    }
     throw createOpenSearchError(
       OPENSEARCH_TRANSPORT,
       'OpenSearch response body could not be read: ' + error.message,
@@ -1035,7 +1043,10 @@ async function fetchOpenSearchEnvelope(instance, req) {
         OPENSEARCH_TRANSPORT,
         'OpenSearch request failed with HTTP status ' + response.status + (preview ? ': ' + preview : ''),
         { outerStatus: response.status, body: text.slice(0, 4000) },
-        { httpStatus: response.status, retryable: response.status >= 500 }
+        {
+          httpStatus: response.status,
+          retryable: response.status === 408 || response.status === 429 || response.status >= 500
+        }
       );
     }
     throw createOpenSearchError(
@@ -1048,7 +1059,9 @@ async function fetchOpenSearchEnvelope(instance, req) {
 
   if (!response.ok) {
     const cause = body && body.error ? unwrapOpenSearchError(body.error) : undefined;
-    let classification = { code: OPENSEARCH_TRANSPORT, retryable: true };
+    // A deterministic 4xx (other than 408/429) will not succeed on retry.
+    const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+    let classification = { code: OPENSEARCH_TRANSPORT, retryable: retryable };
     if (
       cause &&
       (cause.rootCauseType.includes('circuit_breaking_exception') ||
@@ -1080,6 +1093,12 @@ async function fetchOpenSearchEnvelope(instance, req) {
         },
         { httpStatus: 502, retryable: false }
       );
+    }
+    if (req.allowItemErrors) {
+      // Descriptor partitioning inspects per-child errors (for example
+      // too_many_buckets_exception) and retries with finer partitions.
+      // Callers that opt in validate the raw items themselves.
+      return body.responses;
     }
     return body.responses.map((item, slot) =>
       validateOpenSearchMsearchItem(item, slot, response.status, req.requireExactTotals)
@@ -1196,6 +1215,7 @@ esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMo
   const maxRequests = positiveIntegerOption('CDM_MSEARCH_MAX_REQUESTS_PER_BATCH', 64);
   const timeoutMs = openSearchTimeoutMs();
   const requireExactTotals = options.requireExactTotals === true;
+  const allowItemErrors = options.allowItemErrors === true;
   const allResponses = [];
   let idx = 0;
   let reqs = [];
@@ -1215,7 +1235,8 @@ esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMo
           kind: kind,
           expectedSlots: currentSlots,
           timeoutMs: timeoutMs,
-          requireExactTotals: requireExactTotals
+          requireExactTotals: requireExactTotals,
+          allowItemErrors: allowItemErrors
         });
         ndjson = '';
         ndjsonBytes = 0;
@@ -1234,7 +1255,8 @@ esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMo
         kind: kind,
         expectedSlots: currentSlots,
         timeoutMs: timeoutMs,
-        requireExactTotals: requireExactTotals
+        requireExactTotals: requireExactTotals,
+        allowItemErrors: allowItemErrors
       });
     }
 
@@ -1293,7 +1315,8 @@ mSearch = async function (
   aggs,
   size,
   sort,
-  extraFiltersByQuery
+  extraFiltersByQuery,
+  searchOptions
 ) {
   if (typeof termKeys !== typeof []) return;
   if (typeof values !== typeof []) return;
@@ -1340,7 +1363,11 @@ mSearch = async function (
   }
   debuglog('mSearch(): calling esJsonArrRequest()');
   var responses = await esJsonArrRequest(instance, index, '/_msearch', jsonArr, yearDotMonth, {
-    requireExactTotals: !hasAggregations
+    // Exact totals are enforced for unbounded lookups.  Callers that request a
+    // deliberate page (for example the run listing capped at 1000) opt out so
+    // a larger result set keeps returning the documented page instead of
+    // failing.
+    requireExactTotals: !hasAggregations && !(searchOptions && searchOptions.allowTruncatedResults)
   });
   //debuglog('mSearch(): returned from calling esJsonArrRequest(), responses:\n' + JSON.stringify(responses, null, 2));
   memUsage();
@@ -1384,7 +1411,10 @@ mSearch = async function (
           { httpStatus: 502 }
         );
       }
-      if (response.hits.total.relation !== 'eq' || Number(response.hits.total.value) !== response.hits.hits.length) {
+      if (
+        !(searchOptions && searchOptions.allowTruncatedResults) &&
+        (response.hits.total.relation !== 'eq' || Number(response.hits.total.value) !== response.hits.hits.length)
+      ) {
         throw createOpenSearchError(
           'OPENSEARCH_QUERY_TRUNCATED',
           'OpenSearch hit response did not return every matching document',
@@ -1782,7 +1812,9 @@ exports.getIterations = getIterations;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetTags = async function (instance, runIds, yearDotMonth) {
-  return await mSearch(instance, 'tag', yearDotMonth, ['run.run-uuid'], [runIds], 'tag', null, 1000);
+  return await mSearch(instance, 'tag', yearDotMonth, ['run.run-uuid'], [runIds], 'tag', null, 1000, null, null, {
+    allowTruncatedResults: true
+  });
 };
 
 // --------------------------------------------------------------------------------------------------------------
@@ -2220,7 +2252,19 @@ exports.findInstanceFromPeriod = findInstanceFromPeriod;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetParams = async function (instance, iterIds, yearDotMonth) {
-  return await mSearch(instance, 'param', yearDotMonth, ['iteration.iteration-uuid'], [iterIds], 'param', null, 1000);
+  return await mSearch(
+    instance,
+    'param',
+    yearDotMonth,
+    ['iteration.iteration-uuid'],
+    [iterIds],
+    'param',
+    null,
+    1000,
+    null,
+    null,
+    { allowTruncatedResults: true }
+  );
 };
 exports.mgetParams = mgetParams;
 
@@ -2230,7 +2274,19 @@ exports.getParams = getParams;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetIterationDoc = async function (instance, iterIds, yearDotMonth) {
-  return await mSearch(instance, 'iteration', yearDotMonth, ['iteration.iteration-uuid'], [iterIds], '', null, 1000);
+  return await mSearch(
+    instance,
+    'iteration',
+    yearDotMonth,
+    ['iteration.iteration-uuid'],
+    [iterIds],
+    '',
+    null,
+    1000,
+    null,
+    null,
+    { allowTruncatedResults: true }
+  );
 };
 
 // --------------------------------------------------------------------------------------------------------------
@@ -2267,7 +2323,9 @@ exports.getBenchmarkName = getBenchmarkName;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetRunData = async function (instance, runIds, yearDotMonth) {
-  return await mSearch(instance, 'run', yearDotMonth, ['run.run-uuid'], [runIds], '', null, 1000);
+  return await mSearch(instance, 'run', yearDotMonth, ['run.run-uuid'], [runIds], '', null, 1000, null, null, {
+    allowTruncatedResults: true
+  });
 };
 
 // --------------------------------------------------------------------------------------------------------------
@@ -3386,8 +3444,12 @@ function openSearchResponseProblem(response, requireAggregations) {
       status: response.status
     };
   }
-  if (response.timed_out === true || response.terminated_early === true) {
-    return { type: 'search_timeout', reason: 'OpenSearch descriptor query timed out or terminated early', status: 504 };
+  // Aggregation-only searches legitimately return terminated_early; the
+  // transport rejects only real timeouts (timed_out === true).  Keep this
+  // validator in parity so a successful descriptor response is not turned
+  // into a 504.
+  if (response.timed_out === true) {
+    return { type: 'search_timeout', reason: 'OpenSearch descriptor query timed out', status: 504 };
   }
   if (response._shards && Number(response._shards.failed) > 0) {
     return {
@@ -3396,13 +3458,10 @@ function openSearchResponseProblem(response, requireAggregations) {
       status: 502
     };
   }
-  if (response.hits && response.hits.total && response.hits.total.relation === 'gte') {
-    return {
-      type: 'truncated_total',
-      reason: 'OpenSearch returned a lower-bound hit total',
-      status: 502
-    };
-  }
+  // Descriptor queries are aggregation-only and do not request exact hit
+  // totals, so a lower-bound total is expected and must not fail the query.
+  // Exact hit totals are enforced by the transport for hit lookups, and
+  // hit-count limits have their own explicit handling.
   if (
     requireAggregations &&
     (response.aggregations === null || isUndefined(response.aggregations) || typeof response.aggregations !== 'object')
@@ -3571,7 +3630,9 @@ async function requestMetricDescriptorQueries(
   });
   let responses;
   try {
-    responses = await options.request(instance, 'metric_desc', '/_msearch', jsonArr, yearDotMonth);
+    responses = await options.request(instance, 'metric_desc', '/_msearch', jsonArr, yearDotMonth, {
+      allowItemErrors: true
+    });
   } catch (error) {
     if (
       error &&

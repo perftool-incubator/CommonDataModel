@@ -463,3 +463,42 @@ test('returns a structured error instead of dereferencing a failed transport res
     global.fetch = originalFetch;
   }
 });
+
+test('accepts descriptor aggregations that terminated early with lower-bound totals', async () => {
+  const rows = rowsForPartitions();
+  const fake = fakeOpenSearch(rows);
+  const calls = [];
+  const terminatedEarly = async (...args) => {
+    calls.push(args);
+    const responses = await fake.request(...args);
+    return responses.map((item) =>
+      item && item.aggregations
+        ? {
+            ...item,
+            timed_out: false,
+            terminated_early: true,
+            hits: { total: { value: 20000, relation: 'gte' }, hits: [] }
+          }
+        : item
+    );
+  };
+
+  const result = await cdm.getMetricGroupsFromBreakouts(
+    { host: 'opensearch.example' },
+    [querySet(['hostname', 'cmd'])],
+    '@2026.11',
+    { request: terminatedEarly, maxQueries: 20, maxDepth: 4 }
+  );
+
+  assert.ok(
+    calls.some((call) => call[5] && call[5].allowItemErrors === true),
+    'descriptor requests must opt in to raw child errors'
+  );
+  assert.equal(result['ret-code'], 0, JSON.stringify(result));
+  assert.deepEqual(Object.keys(result['metric-id-sets'][0]).sort(), [
+    '<h1>-<f1>',
+    '<h1>-<f2>',
+    '<h2>-<f3>',
+    '<h2>-<f4>'
+  ]);
+});

@@ -220,7 +220,19 @@ app.get('/api/v1/runs', async (req, res) => {
         continue;
       }
       var ydm = getYdm(instance, 'run', req);
-      var instanceRunIds = await cdm.mSearch(instance, 'run', ydm, termKeys, values, 'run.run-uuid', null, 1000);
+      var instanceRunIds = await cdm.mSearch(
+        instance,
+        'run',
+        ydm,
+        termKeys,
+        values,
+        'run.run-uuid',
+        null,
+        1000,
+        null,
+        null,
+        { allowTruncatedResults: true }
+      );
       if (typeof instanceRunIds[0] != 'undefined') {
         allInstanceRunIds.push(instanceRunIds[0]);
       }
@@ -1678,11 +1690,21 @@ function metricDataSetFailureBody(resp) {
   };
 }
 
+// Upstream diagnostics stay in the server log; the public API must not expose
+// internal OpenSearch URLs or raw upstream response bodies.
+function clientVisibleOpenSearchDetails(details) {
+  if (!details || typeof details !== 'object') return details;
+  const sanitized = Object.assign({}, details);
+  delete sanitized.url;
+  delete sanitized.body;
+  return sanitized;
+}
+
 function metricDataThrownErrorBody(error) {
   return {
     code: error.code || 'INTERNAL_ERROR',
     error: error.message || 'Internal server error while fetching metric data',
-    details: error.details,
+    details: clientVisibleOpenSearchDetails(error.details),
     recoveryHint: error.recoveryHint
   };
 }
@@ -1873,6 +1895,7 @@ app.post('/api/v1/metric-data', async (req, res) => {
     res.json(metric_data);
   } catch (error) {
     serverError('Error in /api/v1/metric-data:', error);
+    if (error && error.details) serverError('OpenSearch error details: ' + JSON.stringify(error.details));
     const status = Number.isSafeInteger(error.httpStatus)
       ? error.httpStatus
       : error.code === 'NATIVE_STATS_LIMIT'

@@ -586,3 +586,78 @@ function boundary(id, begin, end, value) {
     }
   };
 }
+
+test('msearch transport can surface raw child errors for descriptor partitioning', async () => {
+  const tooManyBuckets = {
+    status: 400,
+    error: {
+      type: 'too_many_buckets_exception',
+      reason: 'Trying to create too many buckets. Must be less than or equal to: [65535] but was [65536].'
+    }
+  };
+
+  const raw = await withFetch(
+    async () => response(200, { responses: [tooManyBuckets] }),
+    () =>
+      cdm.esJsonArrRequest(instance, 'metric_data', '/_msearch', ['{}', '{"query":{"match_all":{}},"size":0}'], '@*', {
+        allowItemErrors: true
+      })
+  );
+  assert.equal(raw[0].error.type, 'too_many_buckets_exception');
+
+  await assert.rejects(
+    withFetch(
+      async () => response(200, { responses: [tooManyBuckets] }),
+      () =>
+        cdm.esJsonArrRequest(instance, 'metric_data', '/_msearch', ['{}', '{"query":{"match_all":{}},"size":0}'], '@*')
+    ),
+    (error) => {
+      assert.equal(error.code, 'OPENSEARCH_QUERY_FAILED');
+      assert.equal(error.httpStatus, 400);
+      return true;
+    }
+  );
+});
+
+test('mSearch can return a deliberately capped page instead of failing on truncation', async () => {
+  const truncated = {
+    hits: {
+      total: { value: 1001, relation: 'eq' },
+      hits: [{ _source: { iteration: { 'primary-period': 'measurement' } } }]
+    }
+  };
+  await withFetch(
+    async () => response(200, { responses: [truncated] }),
+    async () => {
+      await assert.rejects(
+        () =>
+          cdm.mSearch(
+            instance,
+            'iteration',
+            '@*',
+            ['iteration.iteration-uuid'],
+            [['iteration-1']],
+            'iteration.primary-period',
+            null,
+            1000
+          ),
+        (error) => error.code === 'OPENSEARCH_QUERY_TRUNCATED'
+      );
+
+      const result = await cdm.mSearch(
+        instance,
+        'iteration',
+        '@*',
+        ['iteration.iteration-uuid'],
+        [['iteration-1']],
+        'iteration.primary-period',
+        null,
+        1000,
+        null,
+        null,
+        { allowTruncatedResults: true }
+      );
+      assert.deepEqual(result, [['measurement']]);
+    }
+  );
+});
