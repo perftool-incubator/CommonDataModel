@@ -227,10 +227,12 @@ test('metric-data plan uses exact bounded boundary searches and inclusive durati
   assert.deepEqual(result[0].label, [{ begin: 100, end: 199, value: 10 }]);
 });
 
-test('mSearch treats an undefined aggregation as a hit lookup', async () => {
-  const result = await withFetch(
-    async () =>
-      response(200, {
+test('mSearch omits null and undefined aggregations from hit lookups', async () => {
+  const queries = [];
+  await withFetch(
+    async (url, options) => {
+      queries.push(parseNdjson(options.body)[0].query);
+      return response(200, {
         responses: [
           {
             hits: {
@@ -243,19 +245,28 @@ test('mSearch treats an undefined aggregation as a hit lookup', async () => {
             }
           }
         ]
-      }),
-    () =>
-      cdm.mSearch(
-        instance,
-        'iteration',
-        '@*',
-        ['iteration.iteration-uuid'],
-        [['iteration-1']],
-        'iteration.primary-period'
-      )
+      });
+    },
+    async () => {
+      for (const aggs of [undefined, null]) {
+        const result = await cdm.mSearch(
+          instance,
+          'iteration',
+          '@*',
+          ['iteration.iteration-uuid'],
+          [['iteration-1']],
+          'iteration.primary-period',
+          aggs
+        );
+        assert.deepEqual(result, [['measurement']]);
+      }
+    }
   );
 
-  assert.deepEqual(result, [['measurement']]);
+  assert.equal(queries.length, 2);
+  for (const query of queries) {
+    assert.equal(Object.prototype.hasOwnProperty.call(query, 'aggs'), false);
+  }
 });
 
 test('msearch packer keeps an even child batch in one envelope', async () => {

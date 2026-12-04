@@ -1298,7 +1298,7 @@ mSearch = async function (
       if (isDefined(sort)) req.sort = sort;
     }
     // aggs is not an array, and is used the same for all queries
-    if (isDefined(aggs)) {
+    if (isDefined(aggs) && aggs !== null) {
       req['aggs'] = aggs;
     }
     jsonArr.push('{}');
@@ -1315,7 +1315,7 @@ mSearch = async function (
   var retData = [];
   for (var i = 0; i < responses.length; i++) {
     const response = responses[i];
-    if (isDefined(aggs)) {
+    if (isDefined(aggs) && aggs !== null) {
       const termsAgg = response.aggregations && response.aggregations.source;
       if (!termsAgg || !Array.isArray(termsAgg.buckets)) {
         throw createOpenSearchError(
