@@ -1029,6 +1029,15 @@ async function fetchOpenSearchEnvelope(instance, req) {
   try {
     body = JSON.parse(text);
   } catch (error) {
+    if (!response.ok) {
+      const preview = text.trim().slice(0, 400);
+      throw createOpenSearchError(
+        OPENSEARCH_TRANSPORT,
+        'OpenSearch request failed with HTTP status ' + response.status + (preview ? ': ' + preview : ''),
+        { outerStatus: response.status, body: text.slice(0, 4000) },
+        { httpStatus: response.status, retryable: response.status >= 500 }
+      );
+    }
     throw createOpenSearchError(
       OPENSEARCH_UPSTREAM_MALFORMED,
       'OpenSearch returned a malformed JSON response',
@@ -1049,7 +1058,9 @@ async function fetchOpenSearchEnvelope(instance, req) {
     }
     throw createOpenSearchError(
       classification.code,
-      'OpenSearch request failed with HTTP status ' + response.status,
+      'OpenSearch request failed with HTTP status ' +
+        response.status +
+        (cause && cause.reason ? ': ' + cause.reason : ''),
       cause
         ? openSearchErrorDetails(cause, response.status)
         : { outerStatus: response.status, body: boundedJson(body) },
@@ -1209,6 +1220,7 @@ esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMo
         ndjson = '';
         ndjsonBytes = 0;
         currentSlots = 0;
+        if (reqs.length >= maxRequests) break;
       }
       ndjson += entry;
       ndjsonBytes += entryBytes;
@@ -4259,7 +4271,7 @@ function boundaryResponseDocuments(response, limit, slot) {
       'Metric-data boundary query returned more documents than the expected maximum',
       {
         type: 'boundary_document_limit',
-        reason: 'Each metric ID is expected to contribute at most one boundary document',
+        reason: 'Each metric ID is expected to contribute at most two boundary documents',
         slot: slot,
         expectedLimit: limit,
         returned: response.hits.hits.length
@@ -4523,7 +4535,7 @@ getMetricDataFromIdsSets = async function (instance, sets, metricGroupIdsByLabel
       // duplicate work for a document spanning both boundaries and the very large
       // fixed top-hits collector used by the old bigQuerySize requests.
       const boundaryQuery = (metricIds) => {
-        const boundaryLimit = metricIds.length + 1;
+        const boundaryLimit = metricIds.length * 2 + 1;
         return {
           size: boundaryLimit,
           track_total_hits: boundaryLimit,
@@ -4574,7 +4586,7 @@ getMetricDataFromIdsSets = async function (instance, sets, metricGroupIdsByLabel
       for (let templateIndex = 0; templateIndex < timeRangeTemplates.length; templateIndex++) {
         const template = timeRangeTemplates[templateIndex];
         chunks.forEach((metricIdChunk, chunkIndex) => {
-          const boundaryLimit = metricIdChunk.length + 1;
+          const boundaryLimit = metricIdChunk.length * 2 + 1;
           jsonArr.push('{}', JSON.stringify(template.aggregateQuery(metricIdChunk)));
           jsonArrTracker.push({
             kind: 'aggregate',

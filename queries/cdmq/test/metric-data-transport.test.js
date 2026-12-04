@@ -213,8 +213,8 @@ test('metric-data plan uses exact bounded boundary searches and inclusive durati
   assert.ok(records[0].query.aggs.metric_avg);
   assert.ok(records[0].query.aggs.total_weight);
 
-  assert.equal(records[1].query.size, 2);
-  assert.equal(records[1].query.track_total_hits, 2);
+  assert.equal(records[1].query.size, 3);
+  assert.equal(records[1].query.track_total_hits, 3);
   assert.notEqual(records[1].query.size, 262144);
   const filters = records[1].query.query.bool.filter;
   assert.deepEqual(filters[0], { range: { 'metric_data.end': { gte: 100 } } });
@@ -228,6 +228,45 @@ test('metric-data plan uses exact bounded boundary searches and inclusive durati
   ]);
 
   assert.deepEqual(result[0].label, [{ begin: 100, end: 199, value: 10 }]);
+});
+
+test('metric-data boundary search accepts two clipped documents for one metric ID', async () => {
+  const result = await withFetch(
+    async (url, options) => {
+      const records = parseNdjson(options.body);
+      assert.equal(records[1].query.size, 3);
+      assert.equal(records[1].query.track_total_hits, 3);
+      return response(200, {
+        responses: [
+          { aggregations: { metric_avg: { value: 0 }, total_weight: { value: 0 } } },
+          {
+            hits: {
+              total: { value: 2, relation: 'eq' },
+              hits: [
+                {
+                  _id: 'boundary-before',
+                  _source: { metric_data: { begin: 0, end: 150, value: 10 } }
+                },
+                {
+                  _id: 'boundary-after',
+                  _source: { metric_data: { begin: 151, end: 300, value: 20 } }
+                }
+              ]
+            }
+          }
+        ]
+      });
+    },
+    () =>
+      cdm.getMetricDataFromIdsSets(
+        instance,
+        [{ begin: 100, end: 199, resolution: 1, defaultAggregation: 'sum' }],
+        [{ label: ['metric-id-1'] }],
+        '@*'
+      )
+  );
+
+  assert.ok(Math.abs(result[0].label[0].value - 14.9) < 1e-9, JSON.stringify(result));
 });
 
 test('mSearch omits null and undefined aggregations from hit lookups', async () => {
@@ -336,6 +375,43 @@ test('msearch packer keeps an even child batch in one envelope', async () => {
   assert.equal(parseNdjson(requests[0].options.body).length, 40);
 });
 
+test('msearch packer respects the request limit after body splits', async () => {
+  const oldMax = process.env.CDM_MSEARCH_MAX_REQUESTS_PER_BATCH;
+  const oldBytes = process.env.CDM_MSEARCH_MAX_BODY_BYTES;
+  process.env.CDM_MSEARCH_MAX_REQUESTS_PER_BATCH = '2';
+  process.env.CDM_MSEARCH_MAX_BODY_BYTES = '100';
+  let active = 0;
+  let maxActive = 0;
+  try {
+    await withFetch(
+      async (url, options) => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        const records = parseNdjson(options.body);
+        await new Promise((resolve) => setImmediate(resolve));
+        active--;
+        return response(200, {
+          responses: records.map(() => ({ hits: { total: { value: 0, relation: 'eq' }, hits: [] } }))
+        });
+      },
+      async () => {
+        const jsonArr = [];
+        for (let index = 0; index < 8; index++) {
+          jsonArr.push('{}', '{"query":{"match_all":{}},"size":0,"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}');
+        }
+        const responses = await cdm.esJsonArrRequest(instance, 'metric_data', '/_msearch', jsonArr, '@*');
+        assert.equal(responses.length, 8);
+      }
+    );
+  } finally {
+    if (oldMax === undefined) delete process.env.CDM_MSEARCH_MAX_REQUESTS_PER_BATCH;
+    else process.env.CDM_MSEARCH_MAX_REQUESTS_PER_BATCH = oldMax;
+    if (oldBytes === undefined) delete process.env.CDM_MSEARCH_MAX_BODY_BYTES;
+    else process.env.CDM_MSEARCH_MAX_BODY_BYTES = oldBytes;
+  }
+  assert.ok(maxActive <= 2, 'max concurrent requests was ' + maxActive);
+});
+
 test('metric-ID lookup uses bounded pages and search_after pagination', async () => {
   const originalPageSize = process.env.CDM_METRIC_ID_PAGE_SIZE;
   process.env.CDM_METRIC_ID_PAGE_SIZE = '2';
@@ -414,6 +490,27 @@ test('msearch transport preserves a per-item HTTP status without an error body',
       assert.equal(error.code, 'OPENSEARCH_QUERY_FAILED');
       assert.equal(error.httpStatus, 429);
       assert.equal(error.details.openSearchStatus, 429);
+      return true;
+    }
+  );
+});
+
+test('msearch transport preserves an upstream status for non-JSON errors', async () => {
+  await assert.rejects(
+    withFetch(
+      async () => ({
+        ok: false,
+        status: 503,
+        text: async () => 'upstream unavailable'
+      }),
+      () => cdm.esJsonArrRequest(instance, 'metric_data', '/_msearch', ['{}', '{"query":{"match_all":{}}}'], '@*')
+    ),
+    (error) => {
+      assert.equal(error.code, 'OPENSEARCH_TRANSPORT');
+      assert.equal(error.httpStatus, 503);
+      assert.equal(error.retryable, true);
+      assert.equal(error.details.outerStatus, 503);
+      assert.equal(error.details.body, 'upstream unavailable');
       return true;
     }
   );
