@@ -434,23 +434,71 @@ test('reports a malformed descriptor response without a reading-key exception', 
 
 test('returns a structured error instead of dereferencing a failed transport result', async () => {
   const originalFetch = global.fetch;
-  global.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+  global.fetch = async () => ({
+    ok: false,
+    status: 503,
+    text: async () => JSON.stringify({ error: { type: 'cluster_not_available', reason: 'OpenSearch is unavailable' } })
+  });
   try {
-    const responses = await cdm.esJsonArrRequest(
-      {
-        host: 'opensearch.example',
-        ver: 'v10dev',
-        indices: { v10dev: ['cdm-v10dev-metric_desc@*'] }
-      },
-      'metric_desc',
-      '/_msearch',
-      ['{}', '{"query":{"match_all":{}}}'],
-      '@*'
+    await assert.rejects(
+      cdm.esJsonArrRequest(
+        {
+          host: 'opensearch.example',
+          ver: 'v10dev',
+          indices: { v10dev: ['cdm-v10dev-metric_desc@*'] }
+        },
+        'metric_desc',
+        '/_msearch',
+        ['{}', '{"query":{"match_all":{}}}'],
+        '@*'
+      ),
+      (error) => {
+        assert.equal(error.code, 'OPENSEARCH_TRANSPORT');
+        assert.equal(error.httpStatus, 503);
+        assert.equal(error.details.outerStatus, 503);
+        return true;
+      }
     );
-    assert.equal(responses.length, 1);
-    assert.equal(responses[0].error.type, 'cdm_transport_error');
-    assert.equal(responses[0].status, 502);
   } finally {
     global.fetch = originalFetch;
   }
+});
+
+test('accepts descriptor aggregations that terminated early with lower-bound totals', async () => {
+  const rows = rowsForPartitions();
+  const fake = fakeOpenSearch(rows);
+  const calls = [];
+  const terminatedEarly = async (...args) => {
+    calls.push(args);
+    const responses = await fake.request(...args);
+    return responses.map((item) =>
+      item && item.aggregations
+        ? {
+            ...item,
+            timed_out: false,
+            terminated_early: true,
+            hits: { total: { value: 20000, relation: 'gte' }, hits: [] }
+          }
+        : item
+    );
+  };
+
+  const result = await cdm.getMetricGroupsFromBreakouts(
+    { host: 'opensearch.example' },
+    [querySet(['hostname', 'cmd'])],
+    '@2026.11',
+    { request: terminatedEarly, maxQueries: 20, maxDepth: 4 }
+  );
+
+  assert.ok(
+    calls.some((call) => call[5] && call[5].allowItemErrors === true),
+    'descriptor requests must opt in to raw child errors'
+  );
+  assert.equal(result['ret-code'], 0, JSON.stringify(result));
+  assert.deepEqual(Object.keys(result['metric-id-sets'][0]).sort(), [
+    '<h1>-<f1>',
+    '<h1>-<f2>',
+    '<h2>-<f3>',
+    '<h2>-<f4>'
+  ]);
 });

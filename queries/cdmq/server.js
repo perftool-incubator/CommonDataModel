@@ -220,7 +220,19 @@ app.get('/api/v1/runs', async (req, res) => {
         continue;
       }
       var ydm = getYdm(instance, 'run', req);
-      var instanceRunIds = await cdm.mSearch(instance, 'run', ydm, termKeys, values, 'run.run-uuid', null, 1000);
+      var instanceRunIds = await cdm.mSearch(
+        instance,
+        'run',
+        ydm,
+        termKeys,
+        values,
+        'run.run-uuid',
+        null,
+        1000,
+        null,
+        null,
+        { allowTruncatedResults: true }
+      );
       if (typeof instanceRunIds[0] != 'undefined') {
         allInstanceRunIds.push(instanceRunIds[0]);
       }
@@ -1651,14 +1663,21 @@ app.get('/api/v1/fields/primary-metrics', async (req, res) => {
 // --------------------------------------------------------------------------------------------------------------
 function metricDataSetFailureStatus(code) {
   if (code === 'INCOMPATIBLE_AGGREGATION') return 400;
-  if (code === 'METRIC_DESCRIPTOR_LIMIT' || code === 'METRIC_ID_LIMIT') return 413;
+  if (code === 'METRIC_DESCRIPTOR_LIMIT' || code === 'METRIC_ID_LIMIT' || code === 'OPENSEARCH_QUERY_TRUNCATED') {
+    return 413;
+  }
+  if (code === 'OPENSEARCH_CIRCUIT_BREAKER' || code === 'OPENSEARCH_REJECTED_EXECUTION') return 429;
+  if (code === 'OPENSEARCH_SEARCH_TIMEOUT') return 504;
   if (
     code === 'OPENSEARCH_QUERY_FAILED' ||
-    code === 'METRIC_DESCRIPTOR_INVALID_RESPONSE' ||
-    code === 'METRIC_DESCRIPTOR_CONFIG'
+    code === 'OPENSEARCH_TRANSPORT' ||
+    code === 'OPENSEARCH_UPSTREAM_MALFORMED' ||
+    code === 'METRIC_DESCRIPTOR_INVALID_RESPONSE'
   ) {
     return 502;
   }
+  if (code === 'METRIC_DATA_BOUNDARY_LIMIT' || code === 'METRIC_DATA_DATA_QUALITY') return 422;
+  if (code === 'METRIC_DESCRIPTOR_CONFIG') return 500;
   return 500;
 }
 
@@ -1668,6 +1687,25 @@ function metricDataSetFailureBody(resp) {
     error: resp['ret-msg'],
     details: resp.details,
     recoveryHint: resp.recoveryHint
+  };
+}
+
+// Upstream diagnostics stay in the server log; the public API must not expose
+// internal OpenSearch URLs or raw upstream response bodies.
+function clientVisibleOpenSearchDetails(details) {
+  if (!details || typeof details !== 'object') return details;
+  const sanitized = Object.assign({}, details);
+  delete sanitized.url;
+  delete sanitized.body;
+  return sanitized;
+}
+
+function metricDataThrownErrorBody(error) {
+  return {
+    code: error.code || 'INTERNAL_ERROR',
+    error: error.message || 'Internal server error while fetching metric data',
+    details: clientVisibleOpenSearchDetails(error.details),
+    recoveryHint: error.recoveryHint
   };
 }
 
@@ -1857,26 +1895,20 @@ app.post('/api/v1/metric-data', async (req, res) => {
     res.json(metric_data);
   } catch (error) {
     serverError('Error in /api/v1/metric-data:', error);
-    const status =
-      error.code === 'NATIVE_STATS_LIMIT'
-        ? 413
-        : error.code === 'NATIVE_STATS_DATA_QUALITY'
-        ? 422
-        : error.code === 'NATIVE_STATS_PIT_UNSUPPORTED'
-        ? 501
-        : 500;
-    res.status(status).json({
-      code: error.code || 'INTERNAL_ERROR',
-      error: [
-        'NATIVE_STATS_CONFIG',
-        'NATIVE_STATS_DATA_QUALITY',
-        'NATIVE_STATS_LIMIT',
-        'NATIVE_STATS_PIT_UNSUPPORTED'
-      ].includes(error.code)
-        ? error.message
-        : 'Internal server error while fetching metric data',
-      details: error.message
-    });
+    if (error && error.details) serverError('OpenSearch error details: ' + JSON.stringify(error.details));
+    const status = Number.isSafeInteger(error.httpStatus)
+      ? error.httpStatus
+      : error.code === 'NATIVE_STATS_LIMIT'
+      ? 413
+      : error.code === 'NATIVE_STATS_DATA_QUALITY'
+      ? 422
+      : error.code === 'NATIVE_STATS_PIT_UNSUPPORTED'
+      ? 501
+      : metricDataSetFailureStatus(error.code);
+    if (Number.isSafeInteger(error.retryAfterMs) && error.retryAfterMs > 0) {
+      res.set('Retry-After', String(Math.ceil(error.retryAfterMs / 1000)));
+    }
+    res.status(status).json(metricDataThrownErrorBody(error));
   }
 });
 
