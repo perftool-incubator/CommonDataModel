@@ -893,7 +893,7 @@ function openSearchErrorDetails(cause, outerStatus, itemStatus, slot) {
   return details;
 }
 
-function openSearchItemProblem(item) {
+function openSearchItemProblem(item, options = {}) {
   if (item === null || isUndefined(item) || typeof item !== 'object') {
     return { type: 'missing_response', reason: 'OpenSearch returned no response for a child search', status: 502 };
   }
@@ -910,11 +910,11 @@ function openSearchItemProblem(item) {
       status: status
     };
   }
-  if (item.timed_out === true || item.terminated_early === true) {
+  if (item.timed_out === true) {
     return {
       topLevelType: 'search_timeout',
       rootCauseType: 'search_timeout',
-      reason: 'OpenSearch child search timed out or terminated early',
+      reason: 'OpenSearch child search timed out',
       status: 504
     };
   }
@@ -927,7 +927,7 @@ function openSearchItemProblem(item) {
       failedShards: Array.isArray(item._shards.failures) ? item._shards.failures.slice(0, 3) : undefined
     };
   }
-  if (item.hits && item.hits.total && item.hits.total.relation === 'gte') {
+  if (options.requireExactTotals && item.hits && item.hits.total && item.hits.total.relation === 'gte') {
     return {
       topLevelType: 'truncated_total',
       rootCauseType: 'truncated_total',
@@ -938,8 +938,8 @@ function openSearchItemProblem(item) {
   return null;
 }
 
-function validateOpenSearchMsearchItem(item, slot, outerStatus) {
-  const problem = openSearchItemProblem(item);
+function validateOpenSearchMsearchItem(item, slot, outerStatus, requireExactTotals) {
+  const problem = openSearchItemProblem(item, { requireExactTotals: requireExactTotals });
   if (!problem) return item;
   const classification = openSearchErrorClassification(problem);
   if (problem.status !== undefined) classification.httpStatus = problem.status;
@@ -1070,7 +1070,9 @@ async function fetchOpenSearchEnvelope(instance, req) {
         { httpStatus: 502, retryable: false }
       );
     }
-    return body.responses.map((item, slot) => validateOpenSearchMsearchItem(item, slot, response.status));
+    return body.responses.map((item, slot) =>
+      validateOpenSearchMsearchItem(item, slot, response.status, req.requireExactTotals)
+    );
   }
 
   if (!body || !Array.isArray(body.items) || body.items.length !== req.expectedSlots) {
@@ -1145,7 +1147,7 @@ function withMsearchLimits(url) {
 }
 
 // --------------------------------------------------------------------------------------------------------------
-esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMonth) {
+esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMonth, options = {}) {
   debuglog('esJsonArrRequest jsonArr.length: ' + jsonArr.length);
 
   if (!Array.isArray(jsonArr) || jsonArr.length % 2 !== 0) {
@@ -1182,6 +1184,7 @@ esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMo
   const maxBytes = positiveIntegerOption('CDM_MSEARCH_MAX_BODY_BYTES', 262144);
   const maxRequests = positiveIntegerOption('CDM_MSEARCH_MAX_REQUESTS_PER_BATCH', 64);
   const timeoutMs = openSearchTimeoutMs();
+  const requireExactTotals = options.requireExactTotals === true;
   const allResponses = [];
   let idx = 0;
   let reqs = [];
@@ -1195,7 +1198,14 @@ esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMo
       const entry = jsonArr[idx] + '\n' + jsonArr[idx + 1] + '\n';
       const entryBytes = Buffer.byteLength(entry, 'utf8');
       if (ndjson !== '' && ndjsonBytes + entryBytes > maxBytes) {
-        reqs.push({ url: url, body: ndjson, kind: kind, expectedSlots: currentSlots, timeoutMs: timeoutMs });
+        reqs.push({
+          url: url,
+          body: ndjson,
+          kind: kind,
+          expectedSlots: currentSlots,
+          timeoutMs: timeoutMs,
+          requireExactTotals: requireExactTotals
+        });
         ndjson = '';
         ndjsonBytes = 0;
         currentSlots = 0;
@@ -1206,7 +1216,14 @@ esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMo
       idx += 2;
     }
     if (ndjson !== '') {
-      reqs.push({ url: url, body: ndjson, kind: kind, expectedSlots: currentSlots, timeoutMs: timeoutMs });
+      reqs.push({
+        url: url,
+        body: ndjson,
+        kind: kind,
+        expectedSlots: currentSlots,
+        timeoutMs: timeoutMs,
+        requireExactTotals: requireExactTotals
+      });
     }
 
     const batchSize = positiveIntegerOption('CDM_MSEARCH_HTTP_CONCURRENCY', 4);
@@ -1269,6 +1286,7 @@ mSearch = async function (
   if (typeof termKeys !== typeof []) return;
   if (typeof values !== typeof []) return;
   var jsonArr = [];
+  const hasAggregations = isDefined(aggs) && aggs !== null;
   // When no filters are provided, issue a single match-all query
   var numQueries = termKeys.length === 0 ? 1 : values[0].length;
   for (var i = 0; i < numQueries; i++) {
@@ -1298,14 +1316,20 @@ mSearch = async function (
       if (isDefined(sort)) req.sort = sort;
     }
     // aggs is not an array, and is used the same for all queries
-    if (isDefined(aggs) && aggs !== null) {
+    if (hasAggregations) {
       req['aggs'] = aggs;
+    } else {
+      // OpenSearch caps totals at 10,000 unless requested explicitly.  Count
+      // one past the requested size so a truncated result remains detectable.
+      req.track_total_hits = Number(req.size) + 1;
     }
     jsonArr.push('{}');
     jsonArr.push(JSON.stringify(req));
   }
   debuglog('mSearch(): calling esJsonArrRequest()');
-  var responses = await esJsonArrRequest(instance, index, '/_msearch', jsonArr, yearDotMonth);
+  var responses = await esJsonArrRequest(instance, index, '/_msearch', jsonArr, yearDotMonth, {
+    requireExactTotals: !hasAggregations
+  });
   //debuglog('mSearch(): returned from calling esJsonArrRequest(), responses:\n' + JSON.stringify(responses, null, 2));
   memUsage();
 
@@ -1315,7 +1339,7 @@ mSearch = async function (
   var retData = [];
   for (var i = 0; i < responses.length; i++) {
     const response = responses[i];
-    if (isDefined(aggs) && aggs !== null) {
+    if (hasAggregations) {
       const termsAgg = response.aggregations && response.aggregations.source;
       if (!termsAgg || !Array.isArray(termsAgg.buckets)) {
         throw createOpenSearchError(

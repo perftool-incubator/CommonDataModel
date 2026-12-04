@@ -156,7 +156,10 @@ test('msearch transport rejects a lower-bound total', async () => {
         response(200, {
           responses: [{ hits: { total: { value: 10000, relation: 'gte' }, hits: [] } }]
         }),
-      () => cdm.esJsonArrRequest(instance, 'metric_data', '/_msearch', ['{}', '{"query":{"match_all":{}}}'], '@*')
+      () =>
+        cdm.esJsonArrRequest(instance, 'metric_data', '/_msearch', ['{}', '{"query":{"match_all":{}}}'], '@*', {
+          requireExactTotals: true
+        })
     ),
     (error) => error.code === 'OPENSEARCH_QUERY_FAILED'
   );
@@ -266,7 +269,47 @@ test('mSearch omits null and undefined aggregations from hit lookups', async () 
   assert.equal(queries.length, 2);
   for (const query of queries) {
     assert.equal(Object.prototype.hasOwnProperty.call(query, 'aggs'), false);
+    assert.ok(query.track_total_hits > query.size);
   }
+});
+
+test('mSearch accepts successful terminated-early aggregation responses', async () => {
+  const queries = [];
+  const result = await withFetch(
+    async (url, options) => {
+      queries.push(parseNdjson(options.body)[0].query);
+      return response(200, {
+        responses: [
+          {
+            took: 3,
+            timed_out: false,
+            terminated_early: true,
+            _shards: { total: 1, successful: 1, skipped: 0, failed: 0 },
+            hits: { total: { value: 10000, relation: 'gte' }, hits: [] },
+            aggregations: {
+              source: { sum_other_doc_count: 0, buckets: [{ key: 'source-1', doc_count: 1 }] }
+            },
+            status: 200
+          }
+        ]
+      });
+    },
+    () =>
+      cdm.mSearch(
+        instance,
+        'metric_desc',
+        '@*',
+        ['run.run-uuid'],
+        [['run-1']],
+        null,
+        { source: { terms: { field: 'metric_desc.source', size: 10000 } } },
+        0
+      )
+  );
+
+  assert.deepEqual(result, [['source-1']]);
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0].track_total_hits, undefined);
 });
 
 test('msearch packer keeps an even child batch in one envelope', async () => {
