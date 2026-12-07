@@ -509,8 +509,27 @@ test('msearch transport preserves an upstream status for non-JSON errors', async
       assert.equal(error.code, 'OPENSEARCH_TRANSPORT');
       assert.equal(error.httpStatus, 503);
       assert.equal(error.retryable, true);
+      assert.equal(error.message, 'OpenSearch request failed with HTTP status 503');
       assert.equal(error.details.outerStatus, 503);
       assert.equal(error.details.body, 'upstream unavailable');
+      return true;
+    }
+  );
+});
+
+test('msearch transport uses a generic message for rejected transport requests', async () => {
+  await assert.rejects(
+    withFetch(
+      async () => {
+        throw new Error('connection refused by internal OpenSearch proxy');
+      },
+      () => cdm.esJsonArrRequest(instance, 'metric_data', '/_msearch', ['{}', '{"query":{"match_all":{}}}'], '@*')
+    ),
+    (error) => {
+      assert.equal(error.code, 'OPENSEARCH_TRANSPORT');
+      assert.equal(error.httpStatus, 502);
+      assert.equal(error.retryable, true);
+      assert.equal(error.message, 'OpenSearch request failed');
       return true;
     }
   );

@@ -12,7 +12,7 @@ const program = new Command();
 var instances = [];
 
 // Server log file — written to /var/lib/crucible/logs/ if it exists, otherwise cwd
-var logDir = '/var/lib/crucible/logs';
+var logDir = process.env.CDM_LOG_DIR || '/var/lib/crucible/logs';
 try {
   fs.mkdirSync(logDir, { recursive: true });
 } catch (e) {
@@ -1044,7 +1044,7 @@ app.post('/api/v1/iterations/metric-values', async (req, res) => {
       if (metricSets.length > 0) {
         var resp = await cdm.getMetricDataSets(inst, metricSets, ydm);
         if (resp['ret-code'] != 0) {
-          return res.status(metricDataSetFailureStatus(resp.code)).json(metricDataSetFailureBody(resp));
+          return res.status(metricDataSetFailureStatus(resp.code)).json(metricDataSetFailureBody(resp, req));
         }
         if (resp['ret-code'] === 0 && resp['data-sets']) {
           var dataSets = resp['data-sets'];
@@ -1453,7 +1453,7 @@ app.post('/api/v1/iterations/supplemental-metric', async (req, res) => {
       if (metricSets.length > 0) {
         var resp = await cdm.getMetricDataSets(inst, metricSets, ydm);
         if (resp['ret-code'] != 0) {
-          return res.status(metricDataSetFailureStatus(resp.code)).json(metricDataSetFailureBody(resp));
+          return res.status(metricDataSetFailureStatus(resp.code)).json(metricDataSetFailureBody(resp, req));
         }
         if (resp['ret-code'] === 0 && resp['data-sets']) {
           var dataSets = resp['data-sets'];
@@ -1681,11 +1681,18 @@ function metricDataSetFailureStatus(code) {
   return 500;
 }
 
-function metricDataSetFailureBody(resp) {
+function logMetricDataSetFailure(resp, req) {
+  if (resp.details) {
+    serverError('OpenSearch error details: ' + JSON.stringify(resp.details), req && req.reqId);
+  }
+}
+
+function metricDataSetFailureBody(resp, req) {
+  logMetricDataSetFailure(resp, req);
   return {
     code: resp.code || 'METRIC_QUERY_FAILED',
     error: resp['ret-msg'],
-    details: resp.details,
+    details: clientVisibleOpenSearchDetails(resp.details),
     recoveryHint: resp.recoveryHint
   };
 }
@@ -1880,7 +1887,7 @@ app.post('/api/v1/metric-data', async (req, res) => {
     };
     var resp = await cdm.getMetricDataSets(instance, [set], yearDotMonth);
     if (resp['ret-code'] != 0) {
-      return res.status(metricDataSetFailureStatus(resp.code)).json(metricDataSetFailureBody(resp));
+      return res.status(metricDataSetFailureStatus(resp.code)).json(metricDataSetFailureBody(resp, req));
     }
     var metric_data = resp['data-sets'][0];
 

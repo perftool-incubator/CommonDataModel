@@ -1014,7 +1014,7 @@ async function fetchOpenSearchEnvelope(instance, req) {
     }
     throw createOpenSearchError(
       OPENSEARCH_TRANSPORT,
-      'OpenSearch request failed: ' + error.message,
+      'OpenSearch request failed',
       { type: 'transport_error', reason: error.message, url: req.url },
       { httpStatus: 502, retryable: true }
     );
@@ -1034,7 +1034,7 @@ async function fetchOpenSearchEnvelope(instance, req) {
     }
     throw createOpenSearchError(
       OPENSEARCH_TRANSPORT,
-      'OpenSearch response body could not be read: ' + error.message,
+      'OpenSearch response body could not be read',
       { type: 'transport_error', reason: error.message, outerStatus: response.status },
       { httpStatus: 502, retryable: true }
     );
@@ -1044,10 +1044,9 @@ async function fetchOpenSearchEnvelope(instance, req) {
     body = JSON.parse(text);
   } catch (error) {
     if (!response.ok) {
-      const preview = text.trim().slice(0, 400);
       throw createOpenSearchError(
         OPENSEARCH_TRANSPORT,
-        'OpenSearch request failed with HTTP status ' + response.status + (preview ? ': ' + preview : ''),
+        'OpenSearch request failed with HTTP status ' + response.status,
         { outerStatus: response.status, body: text.slice(0, 4000) },
         {
           httpStatus: response.status,
