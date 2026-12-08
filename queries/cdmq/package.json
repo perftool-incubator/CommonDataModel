@@ -4,8 +4,9 @@
   "description": "Query Utils for Common Data Model",
   "main": "index.js",
   "scripts": {
-    "test": "npm run test:metric-results && npm run test:period-selection && npm run test:metric-descriptor && npm run test:native-stats && npm run test:native-stats:integration && npm run test:instance-discovery",
-    "test:metric-results": "node --test test/metric-results.test.js test/get-metric-data.test.js",
+    "test": "npm run test:metric-results && npm run test:server-errors && npm run test:period-selection && npm run test:metric-descriptor && npm run test:native-stats && npm run test:native-stats:integration && npm run test:instance-discovery",
+    "test:metric-results": "node --test test/metric-results.test.js test/get-metric-data.test.js test/metric-data-transport.test.js",
+    "test:server-errors": "node --test test/server-error-sanitization.test.js",
     "test:metric-descriptor": "node --test test/metric-descriptor-partition.test.js",
     "test:period-selection": "node --test test/period-selection.test.js",
     "test:native-stats": "node --test test/native-stats.test.js",

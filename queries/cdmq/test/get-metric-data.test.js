@@ -225,6 +225,24 @@ test('CLI reports invalid transform options and API failures', async (t) => {
     assert.match(error.stdout, /Error fetching metric data: query unavailable/);
     return true;
   });
+  const structured = await api(
+    t,
+    {
+      error: 'OpenSearch heap pressure prevented the query',
+      code: 'OPENSEARCH_CIRCUIT_BREAKER',
+      details: { rootCauseType: 'circuit_breaking_exception', durability: 'TRANSIENT' },
+      recoveryHint: 'Retry after heap usage decreases.'
+    },
+    429
+  );
+  await assert.rejects(structured.run(), (error) => {
+    assert.equal(error.code, 1);
+    assert.match(error.stdout, /OpenSearch heap pressure prevented the query/);
+    assert.match(error.stdout, /code=OPENSEARCH_CIRCUIT_BREAKER/);
+    assert.match(error.stdout, /OpenSearch cause=circuit_breaking_exception/);
+    assert.match(error.stdout, /Retry after heap usage decreases/);
+    return true;
+  });
   const empty = await api(t, { values: {} });
   await assert.rejects(empty.run(), (error) => {
     assert.equal(error.code, 1);

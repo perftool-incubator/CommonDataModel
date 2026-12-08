@@ -61,7 +61,18 @@ async function fetchMetricData(serverUrl, params) {
         } else {
           try {
             const errorData = JSON.parse(data);
-            reject(new Error(errorData.error || `HTTP ${res.statusCode}: ${data}`));
+            const parts = [];
+            if (errorData.error) parts.push(String(errorData.error));
+            if (errorData.code) parts.push('code=' + errorData.code);
+            if (errorData.details && errorData.details.rootCauseType) {
+              parts.push('OpenSearch cause=' + errorData.details.rootCauseType);
+            }
+            if (errorData.recoveryHint) parts.push(errorData.recoveryHint);
+            const error = new Error(parts.length > 0 ? parts.join('; ') : `HTTP ${res.statusCode}: ${data}`);
+            error.code = errorData.code;
+            error.details = errorData.details;
+            error.recoveryHint = errorData.recoveryHint;
+            reject(error);
           } catch (e) {
             reject(new Error(`HTTP ${res.statusCode}: ${data}`));
           }

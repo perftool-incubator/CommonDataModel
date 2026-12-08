@@ -18,6 +18,10 @@ Resource limits are configurable on the CDM server with positive-integer environ
 
 High-cardinality breakout discovery is partitioned when OpenSearch reports a bucket limit. `CDM_METRIC_DESCRIPTOR_MAX_QUERIES` (default `128`) bounds descriptor partition subqueries per API call, and `CDM_METRIC_DESCRIPTOR_MAX_DEPTH` (default `8`) bounds recursive splits. Exhausting either limit returns HTTP 413 with `METRIC_DESCRIPTOR_LIMIT`, the OpenSearch cause in `details`, and an actionable `recoveryHint`.
 
+Metric-data `_msearch` requests are slot-aware and require exactly one validated OpenSearch response per child search. CDM rejects outer transport failures, malformed or short response envelopes, per-item OpenSearch errors, failed shards, timed-out searches, and lower-bound totals for hit lookups instead of treating them as empty results. Every `_msearch` metadata line sets `allow_partial_search_results: false`, and OpenSearch authentication headers are preserved. Time-window execution combines the weighted-average and total-weight aggregations, uses one bounded boundary search instead of two `262144`-hit searches, chunks metric-ID filters, and clips boundary documents with inclusive millisecond durations. Metric-ID lookup uses bounded `search_after` pages rather than a single large hit request.
+
+Metric-data transport limits are configurable with positive-integer environment variables. Defaults are `CDM_OPENSEARCH_TIMEOUT_MS=120000`, `CDM_MSEARCH_MAX_BODY_BYTES=262144`, `CDM_MSEARCH_MAX_REQUESTS_PER_BATCH=64`, `CDM_MSEARCH_HTTP_CONCURRENCY=4`, `CDM_MSEARCH_MAX_CONCURRENT_SEARCHES=5`, `CDM_MSEARCH_MAX_CONCURRENT_SHARD_REQUESTS=5`, `CDM_METRIC_ID_PAGE_SIZE=1000`, `CDM_METRIC_ID_MAX=262144`, `CDM_METRIC_ID_CHUNK_SIZE=10000`, and `CDM_METRIC_DATA_LABEL_BATCH_SIZE=10`. Recoverable OpenSearch pressure is reported with structured codes such as `OPENSEARCH_CIRCUIT_BREAKER` (HTTP 429) rather than a generic internal error.
+
 In order to generate this data, you must run a benchmark via automation framework which uses the Common Data Format and index that data into OpenSearch. One of those automation frameworks is the [crucible](https://github.com/perftool-incubator/crucible) project. A subproject of crucible, [crucible-examples](https://github.com/perftool-incubator/crucible-examples), includes scenarios to run some of these benchmarks.
 
 ## Terms
@@ -575,6 +579,46 @@ Supply a run or period and the metric source/type. The response includes `values
 keyed by metric label, with an array of `{ begin, end, value }` time windows per
 label, plus `usedBreakouts`, `remainingBreakouts`, `valueSeriesLabelDecoder`, and
 optional `distributionStats`.
+
+Failed metric-data queries return a structured JSON error:
+
+- `code`: stable machine-readable error identifier.
+- `error`: human-readable error message.
+- `details`: optional object containing sanitized OpenSearch diagnostics.
+- `recoveryHint`: optional actionable recovery guidance.
+
+Client-visible `details` never contain internal OpenSearch URLs or raw upstream
+response bodies; those diagnostics remain in the CDM server log. When a retry
+delay is available, the response also includes a `Retry-After` header.
+
+| HTTP status | Error codes |
+| --- | --- |
+| 400 | `UNKNOWN_FIELDS`, `INVALID_AGGREGATION`, `INVALID_DISTRIBUTION_STATS`, `MISSING_RUN_OR_PERIOD`, `INCOMPATIBLE_AGGREGATION` |
+| 404 | `RUN_NOT_FOUND`, `PERIOD_NOT_FOUND` |
+| 413 | `METRIC_DESCRIPTOR_LIMIT`, `METRIC_ID_LIMIT`, `OPENSEARCH_QUERY_TRUNCATED`, `NATIVE_STATS_LIMIT` |
+| 422 | `METRIC_DATA_BOUNDARY_LIMIT`, `METRIC_DATA_DATA_QUALITY`, `NATIVE_STATS_DATA_QUALITY` |
+| 429 | `OPENSEARCH_CIRCUIT_BREAKER`, `OPENSEARCH_REJECTED_EXECUTION` |
+| 500 | `OPENSEARCH_CONFIG`, `METRIC_DESCRIPTOR_CONFIG`, `NATIVE_STATS_CONFIG`, `METRIC_QUERY_FAILED`, `INTERNAL_ERROR` |
+| 501 | `NATIVE_STATS_PIT_UNSUPPORTED` |
+| 502 | `OPENSEARCH_QUERY_FAILED`, `OPENSEARCH_TRANSPORT`, `OPENSEARCH_UPSTREAM_MALFORMED`, `METRIC_DESCRIPTOR_INVALID_RESPONSE` |
+| 503 | `NO_INSTANCES` |
+| 504 | `OPENSEARCH_SEARCH_TIMEOUT` |
+
+For example, an OpenSearch parent circuit-breaker rejection returns HTTP 429:
+
+```json
+{
+  "code": "OPENSEARCH_CIRCUIT_BREAKER",
+  "error": "OpenSearch metric query failed: [parent] Data too large",
+  "details": {
+    "openSearchStatus": 429,
+    "topLevelType": "search_phase_execution_exception",
+    "rootCauseType": "circuit_breaking_exception",
+    "durability": "TRANSIENT"
+  },
+  "recoveryHint": "OpenSearch heap pressure prevented the query. Retry after heap usage decreases, reduce breakout cardinality, or lower CDM metric-data query concurrency."
+}
+```
 
 Sorting, top-N, percentages, and rendering are client-side operations. Sending
 `sort`, `sort-order`, `top`, `percent-of-total`, or `output-format` in the REST

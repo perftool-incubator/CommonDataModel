@@ -59,6 +59,12 @@ function isDefined(value) {
   return typeof value !== 'undefined';
 }
 
+// OpenSearch rejects JSON null for request fields such as size/sort, so
+// request construction must treat null the same as an omitted value.
+function isPresent(value) {
+  return value !== undefined && value !== null;
+}
+
 function isUndefined(value) {
   return typeof value === 'undefined';
 }
@@ -787,198 +793,492 @@ intersectAllArrays = function (a2D) {
 exports.intersectAllArrays = intersectAllArrays;
 
 // --------------------------------------------------------------------------------------------------------------
-async function fetchBatchedData(instance, reqs, batchSize = 16) {
-  //debuglog('fetchBatchedData() begin');
-  //debuglog('fetchBatchedData() reqs.length: ' + reqs.length);
-  const responses = [];
-  const batches = [];
+const OPENSEARCH_UPSTREAM_MALFORMED = 'OPENSEARCH_UPSTREAM_MALFORMED';
+const OPENSEARCH_TRANSPORT = 'OPENSEARCH_TRANSPORT';
+const OPENSEARCH_CIRCUIT_BREAKER = 'OPENSEARCH_CIRCUIT_BREAKER';
+const OPENSEARCH_REJECTED_EXECUTION = 'OPENSEARCH_REJECTED_EXECUTION';
+const OPENSEARCH_SEARCH_TIMEOUT = 'OPENSEARCH_SEARCH_TIMEOUT';
 
-  for (let i = 0; i < reqs.length; i += batchSize) {
-    batches.push(reqs.slice(i, i + batchSize));
+function createOpenSearchError(code, message, details, options = {}) {
+  const error = new Error(message);
+  error.code = code;
+  error.httpStatus = options.httpStatus || 502;
+  error.details = details || {};
+  error.recoveryHint =
+    options.recoveryHint || 'Check OpenSearch health and the reported error, then retry the metric query.';
+  if (options.retryable !== undefined) error.retryable = options.retryable;
+  if (options.retryAfterMs !== undefined) error.retryAfterMs = options.retryAfterMs;
+  return error;
+}
+
+function firstFailedShardReason(shards) {
+  if (!Array.isArray(shards)) return undefined;
+  const failed = shards.find((shard) => shard && shard.reason);
+  return failed && failed.reason;
+}
+
+function unwrapOpenSearchError(error) {
+  if (!error || typeof error !== 'object') {
+    return { topLevelType: 'opensearch_error', rootCauseType: 'opensearch_error', reason: String(error) };
   }
-
-  for (const batch of batches) {
-    //debuglog('fetchBatchedData() processing batch');
-    const promises = batch.map(async (req) => {
-      try {
-        var osReqStart = Date.now();
-        var bodyLen = req.body ? req.body.length : 0;
-        //console.log POST ' + req.url + ' (' + bodyLen + ' bytes)');
-        if (process.env.CDM_LOG_OS_CURL) {
-          var curlBody = req.body.replace(/'/g, "'\\''");
-          console.log(
-            '[' +
-              new Date().toISOString() +
-              '] [OS-CURL] curl -s -X POST "' +
-              req.url +
-              '" -H "Content-Type: application/json" -d $\'' +
-              curlBody +
-              "'"
-          );
-        }
-        // Use native fetch instead of then-request (which spawns child processes via sync-rpc)
-        const response = await fetch(req.url, {
-          method: 'POST',
-          body: req.body,
-          headers: { 'Content-Type': 'application/json' }
-        });
-        var osElapsed = Date.now() - osReqStart;
-        //console.log POST ' + req.url + ' status=' + response.status + ' in ' + osElapsed + 'ms');
-        if (response.ok) {
-          try {
-            return await response.json();
-          } catch (jsonError) {
-            return await response.text();
-          }
-        } else {
-          throw new Error(`HTTP error! status: ${response.status}`);
-        }
-      } catch (error) {
-        console.error(`Error fetching ${req}:`, error);
-        return null; // Or handle the error as needed
-      }
-    });
-
-    const batchResults = await Promise.all(promises);
-    //debuglog('fetchBatchedData() batchResults.length:' + batchResults.length);
-    for (const batchResult of batchResults) {
-      if (batchResult === null || batchResult === undefined) {
-        responses.push({
-          error: {
-            type: 'cdm_transport_error',
-            reason: 'OpenSearch request failed without returning a response'
-          },
-          status: 502
-        });
-        continue;
-      }
-      const keys = Object.keys(batchResult);
-      // items present if this is document creation
-      if (keys.includes('items')) {
-        responses.push(...batchResult.items);
-      } else {
-        // responses present if this is a query (_msearch)
-        if (keys.includes('responses')) {
-          responses.push(...batchResult.responses);
-        }
-      }
-      //debuglog('fetchBatchedData() responses.length so far:' + responses.length);
-      //debuglog('fetchBatchedData() responses[-1]:\n' + JSON.stringify(responses[responses.length - 1], null, 2));
+  const causes = [];
+  const seen = new Set();
+  function visit(source) {
+    if (!source || typeof source !== 'object' || seen.has(source)) return;
+    seen.add(source);
+    causes.push(source);
+    if (source.caused_by) {
+      if (Array.isArray(source.caused_by)) source.caused_by.forEach(visit);
+      else visit(source.caused_by);
+    }
+    if (Array.isArray(source.root_cause)) source.root_cause.forEach(visit);
+    if (Array.isArray(source.failed_shards)) {
+      source.failed_shards.forEach((shard) => {
+        if (shard && shard.reason && typeof shard.reason === 'object') visit(shard.reason);
+      });
     }
   }
+  visit(error);
+  const topLevel = causes[0] || error;
+  const rootCause = causes[causes.length - 1] || topLevel;
+  const reason = rootCause.reason || firstFailedShardReason(error.failed_shards) || topLevel.reason;
+  return {
+    topLevelType: topLevel.type || 'opensearch_error',
+    rootCauseType: rootCause.type || topLevel.type || 'opensearch_error',
+    reason: reason || 'OpenSearch did not provide an error reason',
+    phase: topLevel.phase,
+    durability: rootCause.durability,
+    bytesWanted: rootCause.bytes_wanted || rootCause.bytesWanted,
+    bytesLimit: rootCause.bytes_limit || rootCause.bytesLimit,
+    failedShards: Array.isArray(error.failed_shards) ? error.failed_shards.slice(0, 3) : undefined
+  };
+}
 
-  //debuglog('fetchBatchedData() responses.length:' + responses.length);
+function openSearchErrorClassification(cause) {
+  const type = cause.rootCauseType || cause.topLevelType || '';
+  if (type.includes('circuit_breaking_exception')) {
+    return {
+      code: OPENSEARCH_CIRCUIT_BREAKER,
+      httpStatus: 429,
+      retryable: true,
+      retryAfterMs: 1000,
+      recoveryHint:
+        'OpenSearch heap pressure prevented the query. Retry after heap usage decreases, reduce breakout cardinality, or lower CDM metric-data query concurrency.'
+    };
+  }
+  if (type.includes('es_rejected_execution_exception')) {
+    return {
+      code: OPENSEARCH_REJECTED_EXECUTION,
+      httpStatus: 429,
+      retryable: true,
+      retryAfterMs: 500,
+      recoveryHint:
+        'OpenSearch rejected the search because its search thread pool was saturated. Retry after load decreases.'
+    };
+  }
+  if (type.includes('timeout_exception') || type.includes('search_timeout')) {
+    return { code: OPENSEARCH_SEARCH_TIMEOUT, httpStatus: 504, retryable: false };
+  }
+  return { code: 'OPENSEARCH_QUERY_FAILED', httpStatus: 502, retryable: false };
+}
+
+function openSearchErrorDetails(cause, outerStatus, itemStatus, slot) {
+  const details = {
+    outerStatus: outerStatus,
+    openSearchStatus: itemStatus,
+    topLevelType: cause.topLevelType,
+    rootCauseType: cause.rootCauseType,
+    reason: cause.reason
+  };
+  if (cause.phase !== undefined) details.phase = cause.phase;
+  if (cause.durability !== undefined) details.durability = cause.durability;
+  if (cause.bytesWanted !== undefined) details.bytesWanted = cause.bytesWanted;
+  if (cause.bytesLimit !== undefined) details.bytesLimit = cause.bytesLimit;
+  if (cause.failedShards !== undefined) details.failedShards = cause.failedShards;
+  if (slot !== undefined) details.slot = slot;
+  return details;
+}
+
+function openSearchItemProblem(item, options = {}) {
+  if (item === null || isUndefined(item) || typeof item !== 'object') {
+    return { type: 'missing_response', reason: 'OpenSearch returned no response for a child search', status: 502 };
+  }
+  if (isDefined(item.error) && item.error !== null) {
+    const cause = unwrapOpenSearchError(item.error);
+    return { ...cause, status: item.status || 502 };
+  }
+  const status = Number(item.status);
+  if (Number.isFinite(status) && (status < 200 || status >= 300)) {
+    return {
+      topLevelType: 'opensearch_http_error',
+      rootCauseType: 'opensearch_http_error',
+      reason: 'OpenSearch returned HTTP status ' + status + ' for a child search',
+      status: status
+    };
+  }
+  if (item.timed_out === true) {
+    return {
+      topLevelType: 'search_timeout',
+      rootCauseType: 'search_timeout',
+      reason: 'OpenSearch child search timed out',
+      status: 504
+    };
+  }
+  if (item._shards && Number(item._shards.failed) > 0) {
+    return {
+      topLevelType: 'shard_search_failure',
+      rootCauseType: 'shard_search_failure',
+      reason: firstFailedShardReason(item._shards.failures) || 'OpenSearch child search had failed shards',
+      status: 502,
+      failedShards: Array.isArray(item._shards.failures) ? item._shards.failures.slice(0, 3) : undefined
+    };
+  }
+  if (options.requireExactTotals && item.hits && item.hits.total && item.hits.total.relation === 'gte') {
+    return {
+      topLevelType: 'truncated_total',
+      rootCauseType: 'truncated_total',
+      reason: 'OpenSearch returned a lower-bound total instead of an exact hit count',
+      status: 502
+    };
+  }
+  return null;
+}
+
+function validateOpenSearchMsearchItem(item, slot, outerStatus, requireExactTotals) {
+  const problem = openSearchItemProblem(item, { requireExactTotals: requireExactTotals });
+  if (!problem) return item;
+  const classification = openSearchErrorClassification(problem);
+  if (problem.status !== undefined) classification.httpStatus = problem.status;
+  throw createOpenSearchError(
+    classification.code,
+    'OpenSearch metric query failed: ' + problem.reason,
+    openSearchErrorDetails(problem, outerStatus, problem.status, slot),
+    classification
+  );
+}
+
+function boundedJson(value) {
+  const text = JSON.stringify(value);
+  return text.length > 4000 ? text.slice(0, 4000) : text;
+}
+
+function openSearchFetchHeaders(instance) {
+  return Object.assign({}, instance && instance.header, { 'Content-Type': 'application/json' });
+}
+
+function openSearchTimeoutMs() {
+  const configured = process.env.CDM_OPENSEARCH_TIMEOUT_MS;
+  if (configured === undefined || configured === '') return 120000;
+  const value = Number(configured);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw createOpenSearchError(
+      'OPENSEARCH_CONFIG',
+      'CDM_OPENSEARCH_TIMEOUT_MS must be a positive integer',
+      { type: 'invalid_timeout_config', reason: 'CDM_OPENSEARCH_TIMEOUT_MS must be a positive integer' },
+      { httpStatus: 500 }
+    );
+  }
+  return value;
+}
+
+async function fetchOpenSearchEnvelope(instance, req) {
+  if (process.env.CDM_LOG_OS_CURL) {
+    const curlBody = req.body.replace(/'/g, "'\\''");
+    console.log(
+      '[' +
+        new Date().toISOString() +
+        '] [OS-CURL] curl -s -X POST "' +
+        req.url +
+        '" -H "Content-Type: application/json" -d $\'' +
+        curlBody +
+        "'"
+    );
+  }
+
+  let response;
+  try {
+    response = await fetch(req.url, {
+      method: 'POST',
+      body: req.body,
+      headers: openSearchFetchHeaders(instance),
+      signal: AbortSignal.timeout(req.timeoutMs)
+    });
+  } catch (error) {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw createOpenSearchError(
+        OPENSEARCH_SEARCH_TIMEOUT,
+        'OpenSearch request timed out after ' + req.timeoutMs + 'ms',
+        { type: 'request_timeout', reason: error.message, url: req.url },
+        { httpStatus: 504, retryable: false }
+      );
+    }
+    throw createOpenSearchError(
+      OPENSEARCH_TRANSPORT,
+      'OpenSearch request failed',
+      { type: 'transport_error', reason: error.message, url: req.url },
+      { httpStatus: 502, retryable: true }
+    );
+  }
+
+  let text;
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw createOpenSearchError(
+        OPENSEARCH_SEARCH_TIMEOUT,
+        'OpenSearch response timed out after ' + req.timeoutMs + 'ms',
+        { type: 'request_timeout', reason: error.message, outerStatus: response.status },
+        { httpStatus: 504, retryable: false }
+      );
+    }
+    throw createOpenSearchError(
+      OPENSEARCH_TRANSPORT,
+      'OpenSearch response body could not be read',
+      { type: 'transport_error', reason: error.message, outerStatus: response.status },
+      { httpStatus: 502, retryable: true }
+    );
+  }
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch (error) {
+    if (!response.ok) {
+      throw createOpenSearchError(
+        OPENSEARCH_TRANSPORT,
+        'OpenSearch request failed with HTTP status ' + response.status,
+        { outerStatus: response.status, body: text.slice(0, 4000) },
+        {
+          httpStatus: response.status,
+          retryable: response.status === 408 || response.status === 429 || response.status >= 500
+        }
+      );
+    }
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'OpenSearch returned a malformed JSON response',
+      { outerStatus: response.status, body: text.slice(0, 4000) },
+      { httpStatus: 502, retryable: false }
+    );
+  }
+
+  if (!response.ok) {
+    const cause = body && body.error ? unwrapOpenSearchError(body.error) : undefined;
+    // A deterministic 4xx (other than 408/429) will not succeed on retry.
+    const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+    let classification = { code: OPENSEARCH_TRANSPORT, retryable: retryable };
+    if (
+      cause &&
+      (cause.rootCauseType.includes('circuit_breaking_exception') ||
+        cause.rootCauseType.includes('es_rejected_execution_exception'))
+    ) {
+      classification = openSearchErrorClassification(cause);
+    }
+    throw createOpenSearchError(
+      classification.code,
+      'OpenSearch request failed with HTTP status ' +
+        response.status +
+        (cause && cause.reason ? ': ' + cause.reason : ''),
+      cause
+        ? openSearchErrorDetails(cause, response.status)
+        : { outerStatus: response.status, body: boundedJson(body) },
+      Object.assign({ httpStatus: response.status }, classification)
+    );
+  }
+
+  if (req.kind === 'msearch') {
+    if (!body || !Array.isArray(body.responses) || body.responses.length !== req.expectedSlots) {
+      throw createOpenSearchError(
+        OPENSEARCH_UPSTREAM_MALFORMED,
+        'OpenSearch _msearch response did not contain one response per child search',
+        {
+          outerStatus: response.status,
+          expectedSlots: req.expectedSlots,
+          actualSlots: body && Array.isArray(body.responses) ? body.responses.length : undefined
+        },
+        { httpStatus: 502, retryable: false }
+      );
+    }
+    if (req.allowItemErrors) {
+      // Descriptor partitioning inspects per-child errors (for example
+      // too_many_buckets_exception) and retries with finer partitions.
+      // Callers that opt in validate the raw items themselves.
+      return body.responses;
+    }
+    return body.responses.map((item, slot) =>
+      validateOpenSearchMsearchItem(item, slot, response.status, req.requireExactTotals)
+    );
+  }
+
+  if (!body || !Array.isArray(body.items) || body.items.length !== req.expectedSlots) {
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'OpenSearch bulk response did not contain one item per operation',
+      {
+        outerStatus: response.status,
+        expectedSlots: req.expectedSlots,
+        actualSlots: body && Array.isArray(body.items) ? body.items.length : undefined
+      },
+      { httpStatus: 502, retryable: false }
+    );
+  }
+  return body.items;
+}
+
+async function fetchBatchedData(instance, reqs, batchSize = 16) {
+  const responses = [];
+  for (let batchStart = 0; batchStart < reqs.length; batchStart += batchSize) {
+    const batch = reqs.slice(batchStart, batchStart + batchSize);
+    const batchResults = await Promise.all(batch.map((req) => fetchOpenSearchEnvelope(instance, req)));
+    for (const batchResult of batchResults) responses.push(...batchResult);
+  }
   return responses;
 }
 
+function positiveIntegerOption(name, fallback) {
+  const configured = process.env[name];
+  if (configured === undefined || configured === '') return fallback;
+  const value = Number(configured);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw createOpenSearchError(
+      'OPENSEARCH_CONFIG',
+      name + ' must be a positive integer',
+      { type: 'invalid_config', reason: name + ' must be a positive integer' },
+      { httpStatus: 500 }
+    );
+  }
+  return value;
+}
+
+function msearchMetadata(header, indices) {
+  let metadata = {};
+  try {
+    metadata = header === undefined || header === null ? {} : JSON.parse(header);
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) metadata = {};
+  } catch (error) {
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'CDM attempted to send an invalid _msearch metadata line',
+      { type: 'invalid_msearch_metadata', reason: error.message },
+      { httpStatus: 500 }
+    );
+  }
+  if (indices !== undefined) metadata.index = indices;
+  metadata.allow_partial_search_results = false;
+  return JSON.stringify(metadata);
+}
+
+function withMsearchLimits(url) {
+  const parsed = new URL(url);
+  parsed.searchParams.set(
+    'max_concurrent_searches',
+    String(positiveIntegerOption('CDM_MSEARCH_MAX_CONCURRENT_SEARCHES', 5))
+  );
+  parsed.searchParams.set(
+    'max_concurrent_shard_requests',
+    String(positiveIntegerOption('CDM_MSEARCH_MAX_CONCURRENT_SHARD_REQUESTS', 5))
+  );
+  return parsed.toString();
+}
+
 // --------------------------------------------------------------------------------------------------------------
-esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMonth) {
-  //debuglog('esJsonArrRequest begin: yearDotMonth: ' + yearDotMonth);
+esJsonArrRequest = async function (instance, docType, action, jsonArr, yearDotMonth, options = {}) {
   debuglog('esJsonArrRequest jsonArr.length: ' + jsonArr.length);
-  memUsage();
-  debuglog('jsonArr MB at beginning of esJsonArrRequest: ' + numMBytes(jsonArr));
 
-  //if (jsonArr.length > 500) {
-  //process.exit(1);
-  //}
+  if (!Array.isArray(jsonArr) || jsonArr.length % 2 !== 0) {
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'CDM request array must contain alternating metadata and query lines',
+      { type: 'invalid_request_array', reason: 'jsonArr length must be even' },
+      { httpStatus: 500 }
+    );
+  }
 
-  var thisJson = '';
-  var url = '';
-  var numIndices = 1;
-  if (docType == '') {
-    // Expect to have the Index and action in the jsonArr itself
-    url = 'http://' + instance['host'] + '/_bulk';
+  let url;
+  const expectedSlots = jsonArr.length / 2;
+  const kind = action === '/_msearch' ? 'msearch' : 'bulk';
+
+  if (docType === '') {
+    url = 'http://' + instance['host'] + action;
   } else {
-    var indexName = getIndexName(docType, instance, yearDotMonth);
+    const indexName = getIndexName(docType, instance, yearDotMonth);
     if (indexName.includes(',')) {
-      // Multi-index: put index in each NDJSON header line instead of the URL
       url = 'http://' + instance['host'] + action;
-      var indices = indexName.split(',');
-      numIndices = indices.length;
-      var indexHeader = JSON.stringify({ index: indices });
-      for (var j = 0; j < jsonArr.length; j += 2) {
-        jsonArr[j] = indexHeader;
-      }
+      const indices = indexName.split(',');
+      for (let j = 0; j < jsonArr.length; j += 2) jsonArr[j] = msearchMetadata(jsonArr[j], indices);
     } else {
       url = 'http://' + instance['host'] + '/' + indexName + action;
     }
   }
-  // Larger chunks = fewer HTTP round-trips to OpenSearch.
-  // _msearch can handle multi-MB bodies; 16KB was overly conservative
-  // and caused hundreds of small HTTP requests that bottleneck on connection limits.
-  var max = 262144; // 256KB
-  var idx = 0;
-  var req_count = 0;
-  var q_count = 0;
-  var ndjson = '';
-  var reqs = [];
-  var theseResps = [];
-  var allResponses = [];
-  // Process queries in chunks no larger than 'max' chars
-  while (idx < jsonArr.length) {
-    while (reqs.length < 64 && idx < jsonArr.length) {
-      // Limit size in order to not exhaust heap
-      // Add the first request (2 lines) even if it exceeds our limit (we don't really have a choice)
-      // The limit we have is likely much lower than what can be handled, but if this becomes a
-      // problem, we'll have to look at either an alternate way to submit a huge request, or we will
-      // have to break up the request into mulitple requests with fewer metric_id's, then sum the
-      // responses.
-      q_count++;
-      ndjson += jsonArr[idx] + '\n' + jsonArr[idx + 1] + '\n';
-      idx += 2;
-      // Add more requests if are any left and the max will not be exceeded
-      if (idx + 2 < jsonArr.length && ndjson.length + jsonArr[idx].length + jsonArr[idx + 1].length < max) {
-        q_count++;
-        ndjson += jsonArr[idx] + '\n' + jsonArr[idx + 1] + '\n';
-        // Remove data from jsonArr to conserve memory (should be cleaned up by GC)
-        delete jsonArr[idx];
-        delete jsonArr[idx + 1];
-        idx += 2;
-      } else {
-        req_count++;
-        q_count = 0;
-        const req = { url: url, body: ndjson };
-        reqs.push(req);
-        ndjson = '';
-      }
-    } //while
-    // Max was not exceeded but there are some requests that have not been submitted
-    if (ndjson != '') {
-      req_count++;
-      q_count = 0;
-      const req = { url: url, body: ndjson };
-      reqs.push(req);
-    }
 
-    var totalSubQueries = jsonArr.length / 2;
-    // Scale concurrency based on request count and size to avoid overwhelming
-    // OpenSearch's search thread pool. Large requests (many sub-queries packed
-    // in 256KB chunks) should use lower concurrency than small ones.
-    var batchSize;
-    if (numIndices > 1) {
-      batchSize = Math.max(1, Math.floor(4 / numIndices));
-    } else if (reqs.length > 16 || (reqs.length > 0 && reqs[0].body.length > 100000)) {
-      // Large request bodies or many requests — limit concurrency
-      batchSize = 4;
-    } else {
-      batchSize = 16;
-    }
-    //console.log ' + reqs.length + ' _msearch request(s), ' + totalSubQueries + ' sub-queries, batchSize=' + batchSize);
-    var responses = await fetchBatchedData(instance, reqs, batchSize);
-    reqs = [];
-
-    debuglog('esJsonArrRequest jsonArr MB: ' + numMBytes(jsonArr));
-    debuglog('esJsonArrRequest responses MB: ' + numMBytes(responses));
-    memUsage();
-
-    allResponses.push(...responses);
-    responses = [];
-
-    debuglog('esJsonArrRequest responses MB after clearing: ' + numMBytes(responses));
-    memUsage();
+  if (kind === 'msearch') {
+    for (let j = 0; j < jsonArr.length; j += 2) jsonArr[j] = msearchMetadata(jsonArr[j]);
+    url = withMsearchLimits(url);
   }
 
-  debuglog('iesJsonArrRequest allResponses ' + numMBytes(allResponses));
+  const maxBytes = positiveIntegerOption('CDM_MSEARCH_MAX_BODY_BYTES', 262144);
+  const maxRequests = positiveIntegerOption('CDM_MSEARCH_MAX_REQUESTS_PER_BATCH', 64);
+  const timeoutMs = openSearchTimeoutMs();
+  const requireExactTotals = options.requireExactTotals === true;
+  const allowItemErrors = options.allowItemErrors === true;
+  const allResponses = [];
+  let idx = 0;
+  let reqs = [];
+
+  while (idx < jsonArr.length) {
+    let ndjson = '';
+    let ndjsonBytes = 0;
+    let currentSlots = 0;
+
+    while (reqs.length < maxRequests && idx < jsonArr.length) {
+      const entry = jsonArr[idx] + '\n' + jsonArr[idx + 1] + '\n';
+      const entryBytes = Buffer.byteLength(entry, 'utf8');
+      if (ndjson !== '' && ndjsonBytes + entryBytes > maxBytes) {
+        reqs.push({
+          url: url,
+          body: ndjson,
+          kind: kind,
+          expectedSlots: currentSlots,
+          timeoutMs: timeoutMs,
+          requireExactTotals: requireExactTotals,
+          allowItemErrors: allowItemErrors
+        });
+        ndjson = '';
+        ndjsonBytes = 0;
+        currentSlots = 0;
+        if (reqs.length >= maxRequests) break;
+      }
+      ndjson += entry;
+      ndjsonBytes += entryBytes;
+      currentSlots++;
+      idx += 2;
+    }
+    if (ndjson !== '') {
+      reqs.push({
+        url: url,
+        body: ndjson,
+        kind: kind,
+        expectedSlots: currentSlots,
+        timeoutMs: timeoutMs,
+        requireExactTotals: requireExactTotals,
+        allowItemErrors: allowItemErrors
+      });
+    }
+
+    const batchSize = positiveIntegerOption('CDM_MSEARCH_HTTP_CONCURRENCY', 4);
+    const responses = await fetchBatchedData(instance, reqs, batchSize);
+    allResponses.push(...responses);
+    reqs = [];
+  }
+
+  if (allResponses.length !== expectedSlots) {
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'OpenSearch transport returned an unexpected number of child responses',
+      { expectedSlots: expectedSlots, actualSlots: allResponses.length },
+      { httpStatus: 502 }
+    );
+  }
 
   debuglog('esJsonArrRequest end');
   return allResponses;
@@ -1020,11 +1320,13 @@ mSearch = async function (
   aggs,
   size,
   sort,
-  extraFiltersByQuery
+  extraFiltersByQuery,
+  searchOptions
 ) {
   if (typeof termKeys !== typeof []) return;
   if (typeof values !== typeof []) return;
   var jsonArr = [];
+  const hasAggregations = isDefined(aggs) && aggs !== null;
   // When no filters are provided, issue a single match-all query
   var numQueries = termKeys.length === 0 ? 1 : values[0].length;
   for (var i = 0; i < numQueries; i++) {
@@ -1037,105 +1339,125 @@ mSearch = async function (
       termObj.term[termKeys[x]] = values[x][i];
       req['query']['bool']['filter'].push(termObj);
 
-      if (isDefined(size)) {
+      if (isPresent(size)) {
         req.size = size;
       } else {
         req.size = bigQuerySize;
       }
 
-      if (isDefined(sort)) req.sort = sort;
+      if (isPresent(sort)) req.sort = sort;
     }
     if (Array.isArray(extraFiltersByQuery) && extraFiltersByQuery[i]) {
       req.query.bool.filter.push(extraFiltersByQuery[i]);
     }
     // When no term filters were added, set size/sort outside the loop
     if (termKeys.length === 0) {
-      req.size = isDefined(size) ? size : bigQuerySize;
-      if (isDefined(sort)) req.sort = sort;
+      req.size = isPresent(size) ? size : bigQuerySize;
+      if (isPresent(sort)) req.sort = sort;
     }
     // aggs is not an array, and is used the same for all queries
-    if (aggs !== null) {
+    if (hasAggregations) {
       req['aggs'] = aggs;
+    } else {
+      // OpenSearch caps totals at 10,000 unless requested explicitly.  Count
+      // one past the requested size so a truncated result remains detectable.
+      req.track_total_hits = Number(req.size) + 1;
     }
     jsonArr.push('{}');
     jsonArr.push(JSON.stringify(req));
   }
   debuglog('mSearch(): calling esJsonArrRequest()');
-  var responses = await esJsonArrRequest(instance, index, '/_msearch', jsonArr, yearDotMonth);
+  var responses = await esJsonArrRequest(instance, index, '/_msearch', jsonArr, yearDotMonth, {
+    // Exact totals are enforced for unbounded lookups.  Callers that request a
+    // deliberate page (for example the run listing capped at 1000) opt out so
+    // a larger result set keeps returning the documented page instead of
+    // failing.
+    requireExactTotals: !hasAggregations && !(searchOptions && searchOptions.allowTruncatedResults)
+  });
   //debuglog('mSearch(): returned from calling esJsonArrRequest(), responses:\n' + JSON.stringify(responses, null, 2));
   memUsage();
 
-  // Unpack response and organize in array of arrays
+  // Unpack response and organize in array of arrays. The transport has already
+  // rejected failed, partial, short, and malformed envelopes; these checks
+  // enforce the result shape expected by this particular mSearch caller.
   var retData = [];
   for (var i = 0; i < responses.length; i++) {
-    // For queries with aggregation
-    if (isDefined(responses[i].aggregations) && Array.isArray(responses[i].aggregations.source.buckets)) {
-      if (responses[i].aggregations.source.sum_other_doc_count > 0) {
-        console.log(
-          'WARNING! msearch aggregation returned sum_other_doc_count > 0, which means not all terms were returned.  This query needs a larger "size"'
+    const response = responses[i];
+    if (hasAggregations) {
+      const termsAgg = response.aggregations && response.aggregations.source;
+      if (!termsAgg || !Array.isArray(termsAgg.buckets)) {
+        throw createOpenSearchError(
+          OPENSEARCH_UPSTREAM_MALFORMED,
+          'OpenSearch msearch response did not contain the expected terms aggregation',
+          { type: 'missing_terms_aggregation', reason: 'expected aggregations.source.buckets', slot: i },
+          { httpStatus: 502 }
         );
       }
-      // Assemble the keys from the bucket for this query (i)
-      var keys = [];
-      responses[i].aggregations.source.buckets.forEach((element) => {
-        keys.push(element.key);
-      });
-      retData[i] = keys;
-
-      // For queries without aggregation
+      if (Number(termsAgg.sum_other_doc_count || 0) > 0) {
+        throw createOpenSearchError(
+          'OPENSEARCH_QUERY_TRUNCATED',
+          'OpenSearch terms aggregation omitted one or more buckets',
+          {
+            type: 'truncated_terms_aggregation',
+            reason: 'sum_other_doc_count is greater than zero',
+            slot: i,
+            sumOtherDocCount: termsAgg.sum_other_doc_count
+          },
+          { httpStatus: 413 }
+        );
+      }
+      retData[i] = termsAgg.buckets.map((element) => element.key);
     } else {
-      debuglog('hits:\n' + JSON.stringify(responses[i], null, 2));
-      if (responses[i].hits == null) {
-        console.log('WARNING! msearch returned data.responses[' + i + '].hits is NULL');
-        console.log(JSON.stringify(responses[i], null, 2));
-        retData[i] = [];
-        continue;
+      if (!response.hits || !Array.isArray(response.hits.hits) || !response.hits.total) {
+        throw createOpenSearchError(
+          OPENSEARCH_UPSTREAM_MALFORMED,
+          'OpenSearch msearch response did not contain complete hit data',
+          { type: 'missing_hits', reason: 'expected hits, hits.hits, and hits.total', slot: i },
+          { httpStatus: 502 }
+        );
       }
-      if (Array.isArray(responses[i].hits.hits) && responses[i].hits.hits.length > 0) {
-        if (
-          responses[i].hits.total.value !== responses[i].hits.hits.length &&
-          req.size != responses[i].hits.hits.length
-        ) {
-          console.log(
-            'WARNING! msearch(size: ' +
-              size +
-              ') responses[' +
-              i +
-              '].hits.total.value (' +
-              responses[i].hits.total.value +
-              ') and responses[' +
-              i +
-              '].hits.hits.length (' +
-              responses[i].hits.hits.length +
-              ') are not equal, which means the returned data is probably incomplete'
-          );
+      if (
+        !(searchOptions && searchOptions.allowTruncatedResults) &&
+        (response.hits.total.relation !== 'eq' || Number(response.hits.total.value) !== response.hits.hits.length)
+      ) {
+        throw createOpenSearchError(
+          'OPENSEARCH_QUERY_TRUNCATED',
+          'OpenSearch hit response did not return every matching document',
+          {
+            type: 'truncated_hits',
+            reason: 'hits.total did not equal the number of returned hits',
+            slot: i,
+            total: response.hits.total,
+            returned: response.hits.hits.length
+          },
+          { httpStatus: 413 }
+        );
+      }
+      var ids = [];
+      response.hits.hits.forEach((element) => {
+        // A source of "x.y" <string> must be converted to reference the object.
+        // For example, a source of "metric_desc.metric_desc-uuid" must reference
+        // the nested metric_desc object before reading the UUID.
+        var obj = element._source;
+        if (source !== '' && source !== null) {
+          source.split('.').forEach((thisObj) => {
+            if (isUndefined(obj[thisObj])) {
+              throw createOpenSearchError(
+                OPENSEARCH_UPSTREAM_MALFORMED,
+                'OpenSearch hit did not contain the requested source field',
+                { type: 'missing_source_field', reason: 'requested field ' + thisObj, slot: i },
+                { httpStatus: 502 }
+              );
+            }
+            obj = obj[thisObj];
+          });
         }
-        var ids = [];
-        responses[i].hits.hits.forEach((element) => {
-          // A source of "x.y" <string> must be converted to reference the object
-          // For example, a source (string) of "metric_desc.metric_desc-uuid" needs to reference metric_desc[id]
-          var obj = element._source;
-          if (source !== '' && source !== null) {
-            // a blank source assumes you want everything returned
-            source.split('.').forEach((thisObj) => {
-              if (isUndefined(obj[thisObj])) {
-                console.log(
-                  'WARNING: the requested source for this query [' + source + '] does not exist in the returned data:\n'
-                );
-                console.log(JSON.stringify(obj, null, 2));
-                return;
-              }
-              obj = obj[thisObj];
-            });
-          }
-          ids.push(obj);
-        });
-        retData[i] = ids;
-      } else {
-        retData[i] = [];
-      }
+        ids.push(obj);
+      });
+      retData[i] = ids;
     }
   }
+
   debuglog('mSearch(): about to return');
   return retData;
 };
@@ -1495,7 +1817,9 @@ exports.getIterations = getIterations;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetTags = async function (instance, runIds, yearDotMonth) {
-  return await mSearch(instance, 'tag', yearDotMonth, ['run.run-uuid'], [runIds], 'tag', null, 1000);
+  return await mSearch(instance, 'tag', yearDotMonth, ['run.run-uuid'], [runIds], 'tag', null, 1000, null, null, {
+    allowTruncatedResults: true
+  });
 };
 
 // --------------------------------------------------------------------------------------------------------------
@@ -1933,7 +2257,19 @@ exports.findInstanceFromPeriod = findInstanceFromPeriod;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetParams = async function (instance, iterIds, yearDotMonth) {
-  return await mSearch(instance, 'param', yearDotMonth, ['iteration.iteration-uuid'], [iterIds], 'param', null, 1000);
+  return await mSearch(
+    instance,
+    'param',
+    yearDotMonth,
+    ['iteration.iteration-uuid'],
+    [iterIds],
+    'param',
+    null,
+    1000,
+    null,
+    null,
+    { allowTruncatedResults: true }
+  );
 };
 exports.mgetParams = mgetParams;
 
@@ -1943,7 +2279,19 @@ exports.getParams = getParams;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetIterationDoc = async function (instance, iterIds, yearDotMonth) {
-  return await mSearch(instance, 'iteration', yearDotMonth, ['iteration.iteration-uuid'], [iterIds], '', null, 1000);
+  return await mSearch(
+    instance,
+    'iteration',
+    yearDotMonth,
+    ['iteration.iteration-uuid'],
+    [iterIds],
+    '',
+    null,
+    1000,
+    null,
+    null,
+    { allowTruncatedResults: true }
+  );
 };
 
 // --------------------------------------------------------------------------------------------------------------
@@ -1980,7 +2328,9 @@ exports.getBenchmarkName = getBenchmarkName;
 
 // --------------------------------------------------------------------------------------------------------------
 mgetRunData = async function (instance, runIds, yearDotMonth) {
-  return await mSearch(instance, 'run', yearDotMonth, ['run.run-uuid'], [runIds], '', null, 1000);
+  return await mSearch(instance, 'run', yearDotMonth, ['run.run-uuid'], [runIds], '', null, 1000, null, null, {
+    allowTruncatedResults: true
+  });
 };
 
 // --------------------------------------------------------------------------------------------------------------
@@ -3085,22 +3435,10 @@ function openSearchResponseProblem(response, requireAggregations) {
     };
   }
   if (isDefined(response.error) && response.error !== null) {
-    let source = response.error;
-    const seen = new Set();
-    while (source && typeof source === 'object' && !seen.has(source)) {
-      seen.add(source);
-      let next;
-      if (source.caused_by && typeof source.caused_by === 'object') {
-        next = Array.isArray(source.caused_by) ? source.caused_by[0] : source.caused_by;
-      } else if (Array.isArray(source.root_cause) && source.root_cause.length > 0) {
-        next = source.root_cause[0];
-      }
-      if (!next || typeof next !== 'object' || seen.has(next)) break;
-      source = next;
-    }
+    const cause = unwrapOpenSearchError(response.error);
     return {
-      type: typeof source === 'string' ? 'opensearch_error' : source.type || 'opensearch_error',
-      reason: typeof source === 'string' ? source : source.reason || 'OpenSearch did not provide an error reason',
+      ...cause,
+      type: cause.rootCauseType || cause.topLevelType,
       status: response.status
     };
   }
@@ -3111,9 +3449,24 @@ function openSearchResponseProblem(response, requireAggregations) {
       status: response.status
     };
   }
+  // Aggregation-only searches legitimately return terminated_early; the
+  // transport rejects only real timeouts (timed_out === true).  Keep this
+  // validator in parity so a successful descriptor response is not turned
+  // into a 504.
   if (response.timed_out === true) {
     return { type: 'search_timeout', reason: 'OpenSearch descriptor query timed out', status: 504 };
   }
+  if (response._shards && Number(response._shards.failed) > 0) {
+    return {
+      type: 'shard_search_failure',
+      reason: firstFailedShardReason(response._shards.failures) || 'OpenSearch descriptor query had failed shards',
+      status: 502
+    };
+  }
+  // Descriptor queries are aggregation-only and do not request exact hit
+  // totals, so a lower-bound total is expected and must not fail the query.
+  // Exact hit totals are enforced by the transport for hit lookups, and
+  // hit-count limits have their own explicit handling.
   if (
     requireAggregations &&
     (response.aggregations === null || isUndefined(response.aggregations) || typeof response.aggregations !== 'object')
@@ -3126,19 +3479,48 @@ function openSearchResponseProblem(response, requireAggregations) {
   }
   return null;
 }
-
 function descriptorTarget(set) {
   return set && set.source && set.type ? set.source + '::' + set.type : 'metric descriptor';
 }
 
 function metricDescriptorProblemError(problem, set) {
-  if (problem.type.includes('too_many_buckets')) {
+  const details = {
+    type: problem.type,
+    reason: problem.reason,
+    status: problem.status
+  };
+  if (problem.topLevelType !== undefined) details.topLevelType = problem.topLevelType;
+  if (problem.rootCauseType !== undefined) details.rootCauseType = problem.rootCauseType;
+  if (problem.phase !== undefined) details.phase = problem.phase;
+  if (problem.durability !== undefined) details.durability = problem.durability;
+  if (problem.bytesWanted !== undefined) details.bytesWanted = problem.bytesWanted;
+  if (problem.bytesLimit !== undefined) details.bytesLimit = problem.bytesLimit;
+
+  if (problem.type.includes('too_many_buckets') || String(problem.rootCauseType).includes('too_many_buckets')) {
     return createMetricDescriptorError(
       METRIC_DESCRIPTOR_LIMIT,
       problem.type,
       descriptorTarget(set) + ': ' + problem.reason,
       metricDescriptorLimitHint,
-      { type: problem.type, reason: problem.reason, status: problem.status }
+      details
+    );
+  }
+  if (String(problem.rootCauseType).includes('circuit_breaking_exception')) {
+    return createMetricDescriptorError(
+      OPENSEARCH_CIRCUIT_BREAKER,
+      problem.type,
+      descriptorTarget(set) + ': ' + problem.reason,
+      'OpenSearch heap pressure prevented the descriptor query. Retry after heap usage decreases or reduce breakout cardinality.',
+      details
+    );
+  }
+  if (String(problem.rootCauseType).includes('es_rejected_execution_exception')) {
+    return createMetricDescriptorError(
+      OPENSEARCH_REJECTED_EXECUTION,
+      problem.type,
+      descriptorTarget(set) + ': ' + problem.reason,
+      'OpenSearch rejected the descriptor query because its search thread pool was saturated. Retry after load decreases.',
+      details
     );
   }
   const code =
@@ -3150,7 +3532,7 @@ function metricDescriptorProblemError(problem, set) {
     problem.type,
     descriptorTarget(set) + ': ' + problem.reason,
     'Check OpenSearch health and the reported error, then retry. If it recurs, reduce the requested breakout scope.',
-    { type: problem.type, reason: problem.reason, status: problem.status }
+    details
   );
 }
 
@@ -3253,8 +3635,20 @@ async function requestMetricDescriptorQueries(
   });
   let responses;
   try {
-    responses = await options.request(instance, 'metric_desc', '/_msearch', jsonArr, yearDotMonth);
+    responses = await options.request(instance, 'metric_desc', '/_msearch', jsonArr, yearDotMonth, {
+      allowItemErrors: true
+    });
   } catch (error) {
+    if (
+      error &&
+      (error.code === OPENSEARCH_CIRCUIT_BREAKER ||
+        error.code === OPENSEARCH_REJECTED_EXECUTION ||
+        error.code === OPENSEARCH_UPSTREAM_MALFORMED ||
+        error.code === OPENSEARCH_TRANSPORT ||
+        error.code === OPENSEARCH_SEARCH_TIMEOUT)
+    ) {
+      throw error;
+    }
     if (error && error.code) throw error;
     throw createMetricDescriptorError(
       OPENSEARCH_QUERY_FAILED,
@@ -3522,8 +3916,44 @@ function buildMetricGroupTermsSet(set, metricGroupTerms) {
 // --------------------------------------------------------------------------------------------------------------
 mgetMetricIdsFromTerms = async function (instance, termsSets, yearDotMonth, requestImpl) {
   requestImpl = requestImpl || esJsonArrRequest;
-  const jsonArr = [];
-  const responseTerms = [];
+  const pageSize = positiveIntegerOption('CDM_METRIC_ID_PAGE_SIZE', 1000);
+  const maxMetricIds = positiveIntegerOption('CDM_METRIC_ID_MAX', bigQuerySize);
+
+  function buildQuery(termsSet, label, searchAfter) {
+    const query = {
+      query: { bool: { filter: JSON.parse('[' + termsSet.termsByLabel[label] + ']') } },
+      _source: 'metric_desc.metric_desc-uuid',
+      size: pageSize,
+      track_total_hits: maxMetricIds + 1,
+      sort: [{ 'metric_desc.metric_desc-uuid': 'asc' }]
+    };
+    const periodFilter = periodScopedMetricDescriptorFilter(termsSet.period);
+    if (periodFilter) query.query.bool.filter.push(periodFilter);
+    if (termsSet.run != null) query.query.bool.filter.push({ term: { 'run.run-uuid': termsSet.run } });
+    (termsSet.regexpFilters || []).forEach((regexpFilter) => {
+      query.query.bool.filter.push({
+        regexp: { ['metric_desc.names.' + regexpFilter.field]: regexpFilter.pattern }
+      });
+    });
+    if (searchAfter !== undefined) query.search_after = searchAfter;
+    return query;
+  }
+
+  function failure(error) {
+    const normalized = metricDescriptorFailureResponse(error, {});
+    return {
+      'metric-id-sets': [],
+      'ret-code': normalized['ret-code'],
+      'ret-msg': normalized['ret-msg'],
+      code: normalized.code,
+      details: normalized.details,
+      recoveryHint: normalized.recoveryHint
+    };
+  }
+
+  const logicalEntries = [];
+  const collectedHits = new Map();
+  let nextEntryId = 0;
   for (let setIndex = 0; setIndex < termsSets.length; setIndex++) {
     const termsSet = termsSets[setIndex];
     if (termsSet.period == null && termsSet.run == null) {
@@ -3533,81 +3963,135 @@ mgetMetricIdsFromTerms = async function (instance, termsSets, yearDotMonth, requ
         'ret-msg': 'ERROR: mgetMetricIdsFromTerms(), terms[' + setIndex + '] must have either a period-id or run-id'
       };
     }
-    const periodFilter = periodScopedMetricDescriptorFilter(termsSet.period);
     for (const label of Object.keys(termsSet.termsByLabel).sort()) {
-      const q = {
-        query: { bool: { filter: JSON.parse('[' + termsSet.termsByLabel[label] + ']') } },
-        _source: 'metric_desc.metric_desc-uuid',
-        size: bigQuerySize
+      const entry = {
+        id: nextEntryId++,
+        setIndex: setIndex,
+        label: label,
+        termsSet: termsSet
       };
-      if (periodFilter) q.query.bool.filter.push(periodFilter);
-      if (termsSet.run != null) q.query.bool.filter.push({ term: { 'run.run-uuid': termsSet.run } });
-      (termsSet.regexpFilters || []).forEach((regexpFilter) => {
-        q.query.bool.filter.push({
-          regexp: { ['metric_desc.names.' + regexpFilter.field]: regexpFilter.pattern }
-        });
-      });
+      logicalEntries.push(entry);
+      collectedHits.set(entry.id, []);
+    }
+  }
+
+  let entries = logicalEntries.map((entry) => ({
+    ...entry,
+    searchAfter: undefined,
+    query: buildQuery(entry.termsSet, entry.label)
+  }));
+
+  while (entries.length > 0) {
+    const jsonArr = [];
+    entries.forEach((entry) => {
       jsonArr.push('{}');
-      jsonArr.push(JSON.stringify(q));
-      responseTerms.push({ setIndex: setIndex, label: label });
+      jsonArr.push(JSON.stringify(entry.query));
+    });
+
+    let responses;
+    try {
+      responses = await requestImpl(instance, 'metric_desc', '/_msearch', jsonArr, yearDotMonth);
+    } catch (error) {
+      return failure(error);
     }
-  }
-  var responses = await requestImpl(instance, 'metric_desc', '/_msearch', jsonArr, yearDotMonth);
-  if (responses == null) {
-    return {
-      'metric-id-sets': [],
-      'ret-code': 3,
-      'ret-msg': 'ERROR: mgetMetricIdsFromTerms() received no response from OpenSearch',
-      code: OPENSEARCH_QUERY_FAILED,
-      recoveryHint: 'Check connectivity to OpenSearch and retry.'
-    };
-  }
-  if (responseTerms.length !== responses.length) {
-    return {
-      'metric-id-sets': [],
-      'ret-code': 2,
-      'ret-msg':
-        'ERROR: mgetMetricIdsFromTerms(): number of _msearch responses (' +
-        responses.length +
-        ') did not match number of requests (' +
-        responseTerms.length +
-        ')',
-      code: METRIC_DESCRIPTOR_INVALID_RESPONSE
-    };
-  }
-  for (let responseIndex = 0; responseIndex < responses.length; responseIndex++) {
-    const problem = openSearchResponseProblem(responses[responseIndex], false);
-    if (problem) {
-      const failure = metricDescriptorProblemError(problem, {});
+    if (responses == null) {
       return {
         'metric-id-sets': [],
-        'ret-code': 4,
-        'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): ' + failure.message,
-        code: failure.code,
-        details: failure.details,
-        recoveryHint: failure.recoveryHint
+        'ret-code': 3,
+        'ret-msg': 'ERROR: mgetMetricIdsFromTerms() received no response from OpenSearch',
+        code: OPENSEARCH_QUERY_FAILED,
+        recoveryHint: 'Check connectivity to OpenSearch and retry.'
       };
     }
-    if (responses[responseIndex].hits == null || !Array.isArray(responses[responseIndex].hits.hits)) {
+    if (entries.length !== responses.length) {
       return {
         'metric-id-sets': [],
-        'ret-code': 4,
-        'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): OpenSearch response did not contain hits',
-        code: METRIC_DESCRIPTOR_INVALID_RESPONSE,
-        details: { type: 'missing_hits', reason: 'metric ID response did not contain hits' }
+        'ret-code': 2,
+        'ret-msg':
+          'ERROR: mgetMetricIdsFromTerms(): number of _msearch responses (' +
+          responses.length +
+          ') did not match number of requests (' +
+          entries.length +
+          ')',
+        code: METRIC_DESCRIPTOR_INVALID_RESPONSE
       };
     }
-    const totalHits = responses[responseIndex].hits.total && Number(responses[responseIndex].hits.total.value);
-    if (totalHits >= bigQuerySize || responses[responseIndex].hits.hits.length >= bigQuerySize) {
-      return {
-        'metric-id-sets': [],
-        'ret-code': 4,
-        'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): hits exceeded max size of ' + bigQuerySize,
-        code: 'METRIC_ID_LIMIT',
-        details: { type: 'metric_id_limit', reason: 'metric descriptor hit limit exceeded' },
-        recoveryHint: 'Add a value or regex filter to reduce matching metric descriptors.'
-      };
+
+    const nextEntries = [];
+    for (let responseIndex = 0; responseIndex < responses.length; responseIndex++) {
+      const entry = entries[responseIndex];
+      const response = responses[responseIndex];
+      const problem = openSearchResponseProblem(response, false);
+      if (problem) {
+        const descriptorFailure = metricDescriptorProblemError(problem, {});
+        return failure(descriptorFailure);
+      }
+      if (response.hits == null || !Array.isArray(response.hits.hits) || !response.hits.total) {
+        return {
+          'metric-id-sets': [],
+          'ret-code': 4,
+          'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): OpenSearch response did not contain complete hits',
+          code: METRIC_DESCRIPTOR_INVALID_RESPONSE,
+          details: { type: 'missing_hits', reason: 'metric ID response did not contain hits' }
+        };
+      }
+
+      const hits = collectedHits.get(entry.id);
+      response.hits.hits.forEach((hit) => hits.push(hit));
+      const total = Number(response.hits.total.value);
+      if ((response.hits.total.relation || 'eq') !== 'eq') {
+        return {
+          'metric-id-sets': [],
+          'ret-code': 4,
+          'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): metric ID count exceeded the configured maximum',
+          code: 'METRIC_ID_LIMIT',
+          details: {
+            type: 'metric_id_limit',
+            reason: 'OpenSearch returned a lower-bound total at the configured limit',
+            limit: maxMetricIds
+          },
+          recoveryHint: 'Add a value or regex filter to reduce matching metric descriptors.'
+        };
+      }
+      if (total > maxMetricIds || hits.length > maxMetricIds) {
+        return {
+          'metric-id-sets': [],
+          'ret-code': 4,
+          'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): hits exceeded max size of ' + maxMetricIds,
+          code: 'METRIC_ID_LIMIT',
+          details: { type: 'metric_id_limit', reason: 'metric descriptor hit limit exceeded', limit: maxMetricIds },
+          recoveryHint: 'Add a value or regex filter to reduce matching metric descriptors.'
+        };
+      }
+
+      if (hits.length < total) {
+        if (response.hits.hits.length === 0) {
+          return {
+            'metric-id-sets': [],
+            'ret-code': 4,
+            'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): pagination made no progress',
+            code: METRIC_DESCRIPTOR_INVALID_RESPONSE,
+            details: { type: 'pagination_no_progress', reason: 'More hits were expected but the page was empty' }
+          };
+        }
+        const lastHit = response.hits.hits[response.hits.hits.length - 1];
+        if (!Array.isArray(lastHit.sort)) {
+          return {
+            'metric-id-sets': [],
+            'ret-code': 4,
+            'ret-msg': 'ERROR: mgetMetricIdsFromTerms(): OpenSearch pagination response omitted sort values',
+            code: METRIC_DESCRIPTOR_INVALID_RESPONSE,
+            details: { type: 'missing_sort_values', reason: 'A full page must include sort values for search_after' }
+          };
+        }
+        nextEntries.push({
+          ...entry,
+          searchAfter: lastHit.sort,
+          query: buildQuery(entry.termsSet, entry.label, lastHit.sort)
+        });
+      }
     }
+    entries = nextEntries;
   }
 
   const metricIdsSets = termsSets.map((termsSet) => {
@@ -3617,9 +4101,8 @@ mgetMetricIdsFromTerms = async function (instance, termsSets, yearDotMonth, requ
     });
     return thisMetricIds;
   });
-  responseTerms.forEach((entry, responseIndex) => {
-    const hits = responses[responseIndex].hits.hits;
-    hits.forEach((hit) => {
+  logicalEntries.forEach((entry) => {
+    collectedHits.get(entry.id).forEach((hit) => {
       metricIdsSets[entry.setIndex][entry.label].push(hit._source.metric_desc['metric_desc-uuid']);
     });
   });
@@ -3666,211 +4149,6 @@ getMetricGroupsFromBreakouts = async function (instance, sets, yearDotMonth, opt
   };
 };
 exports.getMetricGroupsFromBreakouts = getMetricGroupsFromBreakouts;
-
-// --------------------------------------------------------------------------------------------------------------
-sendMetricReq = async function (
-  jsonArr,
-  jsonArrTracker,
-  jsonArrIdx,
-  responses,
-  valueSets,
-  set,
-  label,
-  lastPass,
-  instance,
-  begin,
-  end,
-  resolution,
-  metricIds,
-  yearDotMonth
-) {
-  debuglog('sendMetricReq begin');
-  debuglog(
-    'sendMetricReq, jsonArr MB [' +
-      numMBytes(jsonArr) +
-      ']  responses MB [' +
-      numMBytes(responses) +
-      ']  jsonArrIdx: [' +
-      jsonArrIdx +
-      ']'
-  );
-
-  let jsonArrEstimatedBytes = 0;
-  const chunkMBytes = 32;
-  const duration = Math.floor((end - begin) / resolution);
-  let thisBegin = begin;
-  let thisEnd = begin + duration;
-
-  const indexName = getIndexName('metric_data', instance, yearDotMonth);
-
-  // Pre-serialize metricIds once instead of in every loop iteration
-  const metricIdsJson = JSON.stringify(metricIds);
-
-  // Helper function to build metric IDs array string more efficiently
-  const buildMetricIdsArray = (ids) => {
-    if (ids.length === 0) return '[]';
-    return '["' + ids.join('","') + '"]';
-  };
-
-  const metricIdsArrayStr = buildMetricIdsArray(metricIds);
-
-  // Pre-build query templates with placeholders for timestamps.
-  // The metric UUID terms filter is the bulk of each query (~1KB+ for 36 UUIDs)
-  // and is identical across all 100+ time windows. Building it once and inserting
-  // only the timestamps avoids ~100x redundant string construction.
-  const indexjson = '{"index": "' + indexName + '" }';
-  const q1Prefix = '{"size":0,"query":{"bool":{"filter":[{"range":{"metric_data.end":{"lte":"';
-  const q1Mid = '"}}},{"range":{"metric_data.begin":{"gte":"';
-  const q1Suffix =
-    '"}}},{"terms":{"metric_desc.metric_desc-uuid":' +
-    metricIdsArrayStr +
-    '}}]}},"aggs":{"metric_avg":{"weighted_avg":{"value":{"field":"metric_data.value"},"weight":{"field":"metric_data.duration"}}}}}';
-  const q2Prefix = '{"size":0,"query":{"bool":{"filter":[{"range":{"metric_data.end":{"lte":"';
-  const q2Mid = '"}}},{"range":{"metric_data.begin":{"gte":"';
-  const q2Suffix =
-    '"}}},{"terms":{"metric_desc.metric_desc-uuid":' +
-    metricIdsArrayStr +
-    '}}]}},"aggs":{"total_weight":{"sum":{"field":"metric_data.duration"}}}}';
-
-  // Pre-build boundary query templates per chunk of metricIds
-  const chunkSize = 10000;
-  const boundaryTemplates = [];
-  for (let i = 0; i < metricIds.length; i += chunkSize) {
-    const slicedMetricIdsStr = buildMetricIdsArray(metricIds.slice(i, i + chunkSize));
-    boundaryTemplates.push({
-      q3Prefix:
-        '{"size":' +
-        bigQuerySize +
-        ',"_source":["metric_data.begin","metric_data.end","metric_data.value"],"query":{"bool":{"filter":[{"range":{"metric_data.end":{"gt":"',
-      q3Mid: '"}}},{"range":{"metric_data.begin":{"lte":"',
-      q3Suffix: '"}}},{"terms":{"metric_desc.metric_desc-uuid":' + slicedMetricIdsStr + '}}]}}}',
-      q4Prefix:
-        '{"size":' +
-        bigQuerySize +
-        ',"_source":["metric_data.begin","metric_data.end","metric_data.value"],"query":{"bool":{"filter":[{"range":{"metric_data.end":{"gte":',
-      q4Mid: '}}},{"range":{"metric_data.begin":{"lt":',
-      q4Suffix: '}}},{"terms":{"metric_desc.metric_desc-uuid":' + slicedMetricIdsStr + '}}]}}}'
-    });
-  }
-
-  while (true) {
-    var wi = jsonArr._writeIdx;
-    var ti = jsonArrTracker._writeIdx;
-
-    // Request 1: Weighted average for documents fully within range
-    let reqjson = q1Prefix + thisEnd + q1Mid + thisBegin + q1Suffix;
-    jsonArr[wi] = indexjson;
-    jsonArr[wi + 1] = reqjson;
-    wi += 2;
-    jsonArrTracker[ti] = { label, set, begin: thisBegin, end: thisEnd, numMetricIds: metricIds.length };
-    ti++;
-    jsonArrEstimatedBytes += (indexjson.length + reqjson.length) * 2;
-
-    // Request 2: Total weight
-    reqjson = q2Prefix + thisEnd + q2Mid + thisBegin + q2Suffix;
-    jsonArr[wi] = indexjson;
-    jsonArr[wi + 1] = reqjson;
-    wi += 2;
-    jsonArrTracker[ti] = {};
-    ti++;
-    jsonArrEstimatedBytes += (indexjson.length + reqjson.length) * 2;
-
-    // Requests 3 & 4: Documents partially outside range
-    for (let bt = 0; bt < boundaryTemplates.length; bt++) {
-      const t = boundaryTemplates[bt];
-      // Request 3: End after range
-      reqjson = t.q3Prefix + thisEnd + t.q3Mid + thisEnd + t.q3Suffix;
-      jsonArr[wi] = indexjson;
-      jsonArr[wi + 1] = reqjson;
-      wi += 2;
-      jsonArrTracker[ti] = {};
-      ti++;
-      jsonArrEstimatedBytes += (indexjson.length + reqjson.length) * 2;
-
-      // Request 4: Begin before range
-      reqjson = t.q4Prefix + thisBegin + t.q4Mid + thisBegin + t.q4Suffix;
-      jsonArr[wi] = indexjson;
-      jsonArr[wi + 1] = reqjson;
-      wi += 2;
-      jsonArrTracker[ti] = {};
-      ti++;
-      jsonArrEstimatedBytes += (indexjson.length + reqjson.length) * 2;
-    }
-
-    jsonArr._writeIdx = wi;
-    jsonArrTracker._writeIdx = ti;
-
-    debuglog('jsonArrTracker.length: ' + jsonArrTracker.length);
-    debuglog('jsonArrTracker right before begin and end are updated: ' + JSON.stringify(jsonArrTracker, null, 2));
-
-    // Move to next time slice
-    thisBegin = thisEnd + 1;
-    thisEnd += duration + 1;
-    if (thisEnd > end) {
-      thisEnd = end;
-    }
-
-    if (jsonArrEstimatedBytes / (1024 * 1024) > chunkMBytes || (thisBegin > thisEnd && lastPass)) {
-      //if ((thisBegin > thisEnd && lastPass)) {
-      debuglog('sendMetricReq jsonArr size MB: ' + numMBytes(jsonArr));
-      debuglog('sendMetricReq responses size MB: ' + numMBytes(responses));
-
-      var esStart = Date.now();
-      // Trim the pre-allocated array to actual size before sending
-      var actualLen = jsonArr._writeIdx;
-      var sendArr = jsonArr.slice(0, actualLen);
-      //console.log: submitting ' + actualLen + ' jsonArr entries (' + (jsonArrEstimatedBytes/1024/1024).toFixed(1) + 'MB) to esJsonArrRequest');
-      const theseResponses = await esJsonArrRequest(instance, 'metric_data', '/_msearch', sendArr, yearDotMonth);
-      //console.log: esJsonArrRequest returned ' + theseResponses.length + ' responses in ' + (Date.now()-esStart) + 'ms');
-      responses.push(...theseResponses);
-      jsonArr._writeIdx = 0;
-      jsonArrTracker._writeIdx = 0;
-      jsonArrEstimatedBytes = 0;
-
-      // Process responses
-      debuglog('sendMetricReq jsonArrTracker.length:' + jsonArrTracker.length);
-      debuglog('sendMetricReq jsonArrTracker:' + JSON.stringify(jsonArrTracker, null, 2));
-      debuglog('jsonArrIdx:' + jsonArrIdx);
-
-      var calcStart = Date.now();
-      while (jsonArrIdx < responses.length * 2) {
-        const trackerIdx = jsonArrIdx / 2;
-        const tracker = jsonArrTracker[trackerIdx];
-        const setIdx = tracker.set;
-        const trackerLabel = tracker.label;
-
-        debuglog('sendMetricReq setIdx: [' + setIdx + ']  label: [' + trackerLabel + ']');
-
-        // Initialize nested structure more efficiently
-        if (!valueSets[setIdx]) {
-          valueSets[setIdx] = {};
-        }
-        if (!valueSets[setIdx][trackerLabel]) {
-          valueSets[setIdx][trackerLabel] = [];
-        }
-
-        jsonArrIdx = calcAvg(
-          tracker.begin,
-          tracker.end,
-          responses,
-          jsonArrIdx,
-          jsonArrTracker,
-          tracker.numMetricIds,
-          'sum',
-          valueSets[setIdx][trackerLabel]
-        );
-      }
-      //console.log: calcAvg processed responses in ' + (Date.now()-calcStart) + 'ms');
-    }
-
-    if (thisBegin > thisEnd) {
-      break;
-    }
-  }
-
-  debuglog('sendMetricReq end, jsonArr MB [' + numMBytes(jsonArr) + ']  responses MB [' + numMBytes(responses) + ']');
-  debuglog('sendMetricReq end, lastPass: ' + lastPass);
-};
 
 // --------------------------------------------------------------------------------------------------------------
 getDefaultAggregation = function (instance, run, source, type, yearDotMonth, periodId) {
@@ -3950,132 +4228,271 @@ getDisallowedAggregations = function (instance, run, source, type, yearDotMonth,
 };
 exports.getDisallowedAggregations = getDisallowedAggregations;
 
-// --------------------------------------------------------------------------------------------------------------
-calcAvg = function (
-  thisBegin,
-  thisEnd,
-  responses,
-  jsonArrIdx,
-  jsonArrTracker,
-  numMetricIds,
-  defaultAggregation,
-  values
-) {
-  debuglog('calcAvg start');
-  debuglog(
-    'calcAvg jsonArrIdx: [' +
-      jsonArrIdx +
-      ']  thisBegin: [' +
-      thisBegin +
-      ']  thisEnd: [' +
-      thisEnd +
-      ']  numMetricIds: [' +
-      numMetricIds +
-      ']'
-  );
+function metricIdChunks(metricIds) {
+  const chunkSize = positiveIntegerOption('CDM_METRIC_ID_CHUNK_SIZE', 10000);
+  const chunks = [];
+  for (let index = 0; index < metricIds.length; index += chunkSize)
+    chunks.push(metricIds.slice(index, index + chunkSize));
+  return chunks.length > 0 ? chunks : [[]];
+}
 
-  var timeWindowDuration = thisEnd - thisBegin + 1;
-  var totalWeightTimesMetrics = timeWindowDuration * numMetricIds;
-  var aggAvg;
-  var aggWeight;
-  var aggAvgTimesWeight;
-  var newWeight;
-  debuglog('calcAvg responses[' + jsonArrIdx / 2 + ']:' + JSON.stringify(responses[jsonArrIdx / 2], null, 2));
-
-  var useMaxMin = defaultAggregation === 'max' || defaultAggregation === 'min';
-  var aggExtreme;
-
-  if (useMaxMin) {
-    var aggKey = defaultAggregation === 'max' ? 'metric_max' : 'metric_min';
-    aggExtreme = responses[jsonArrIdx / 2].aggregations[aggKey].value;
-    aggAvgTimesWeight = 0;
-  } else {
-    aggAvg = responses[jsonArrIdx / 2].aggregations.metric_avg.value;
-    if (isDefined(aggAvg)) {
-      aggWeight = responses[jsonArrIdx / 2 + 1].aggregations.total_weight.value;
-      aggAvgTimesWeight = aggAvg * aggWeight;
-    } else {
-      aggAvg = 0;
-      aggWeight = 0;
-      aggAvgTimesWeight = 0;
-    }
+function requireMetricDataResponse(response, expected, slot) {
+  if (!response || typeof response !== 'object') {
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'OpenSearch metric-data response was missing',
+      { type: 'missing_response', reason: 'expected a metric-data child response', slot: slot },
+      { httpStatus: 502 }
+    );
   }
-
-  // Collect partial documents (time range overlaps window boundaries).
-  // Consolidate by _id to avoid double-counting docs that span both boundaries.
-  var sumValueTimesWeight = 0;
-  var sumWeight = 0;
-  var partialDocs = {};
-  var k;
-  delete responses[jsonArrIdx / 2];
-  delete responses[jsonArrIdx / 2 + 1];
-  delete jsonArrTracker[jsonArrIdx / 2];
-  delete jsonArrTracker[jsonArrIdx / 2 + 1];
-  jsonArrIdx += 4;
-  while (jsonArrIdx / 2 < responses.length && !Object.keys(responses[jsonArrIdx / 2]).includes('aggregations')) {
-    if (responses[jsonArrIdx / 2].hits.total.value !== responses[jsonArrIdx / 2].hits.hits.length) {
-      console.log(
-        'WARNING! getMetricDataFromIdsSets() responses[' +
-          (jsonArrIdx / 2 + k) +
-          '].hits.total.value (' +
-          responses[jsonArrIdx / 2].hits.total.value +
-          ') and responses[' +
-          jsonArrIdx / 2 +
-          '].hits.hits.length (' +
-          responses[jsonArrIdx / 2].hits.hits.length +
-          ') are not equal, which means the returned data is probably incomplete'
+  const problem = openSearchItemProblem(response);
+  if (problem) {
+    const classification = openSearchErrorClassification(problem);
+    if (problem.status !== undefined) classification.httpStatus = problem.status;
+    throw createOpenSearchError(
+      classification.code,
+      'OpenSearch metric-data query failed: ' + problem.reason,
+      openSearchErrorDetails(problem, undefined, problem.status, slot),
+      classification
+    );
+  }
+  if (expected === 'aggregations') {
+    if (!response.aggregations || typeof response.aggregations !== 'object') {
+      throw createOpenSearchError(
+        OPENSEARCH_UPSTREAM_MALFORMED,
+        'OpenSearch metric-data response did not contain aggregations',
+        { type: 'missing_aggregations', reason: 'expected aggregations for a metric-data child search', slot: slot },
+        { httpStatus: 502 }
       );
     }
-    responses[jsonArrIdx / 2].hits.hits.forEach((element) => {
-      partialDocs[element._id] = {};
-      Object.keys(element._source.metric_data).forEach((key) => {
-        partialDocs[element._id][key] = element._source.metric_data[key];
+  } else if (expected === 'hits') {
+    if (!response.hits || !Array.isArray(response.hits.hits) || !response.hits.total) {
+      throw createOpenSearchError(
+        OPENSEARCH_UPSTREAM_MALFORMED,
+        'OpenSearch metric-data response did not contain complete hit data',
+        { type: 'missing_hits', reason: 'expected hits, hits.hits, and hits.total', slot: slot },
+        { httpStatus: 502 }
+      );
+    }
+  }
+}
+
+function aggregateResponseValue(response, aggregation, slot) {
+  if (aggregation === 'max' || aggregation === 'min') {
+    const aggName = aggregation === 'max' ? 'metric_max' : 'metric_min';
+    const agg = response.aggregations[aggName];
+    if (!agg) {
+      throw createOpenSearchError(
+        OPENSEARCH_UPSTREAM_MALFORMED,
+        'OpenSearch metric-data response did not contain the ' + aggName + ' aggregation',
+        { type: 'missing_aggregation', reason: 'expected ' + aggName, slot: slot },
+        { httpStatus: 502 }
+      );
+    }
+    return agg.value === null || agg.value === undefined ? null : Number(agg.value);
+  }
+
+  const average = response.aggregations.metric_avg;
+  const weight = response.aggregations.total_weight;
+  if (!average || !weight) {
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'OpenSearch metric-data response did not contain weighted-average aggregations',
+      { type: 'missing_aggregation', reason: 'expected metric_avg and total_weight', slot: slot },
+      { httpStatus: 502 }
+    );
+  }
+  const averageValue = average.value;
+  const totalWeight = Number(weight.value || 0);
+  if (averageValue === null || averageValue === undefined) return { weightedSum: 0, weight: 0 };
+  return { weightedSum: Number(averageValue) * totalWeight, weight: totalWeight };
+}
+
+function boundaryResponseDocuments(response, limit, slot) {
+  if (response.hits.total.relation !== 'eq') {
+    throw createOpenSearchError(
+      OPENSEARCH_UPSTREAM_MALFORMED,
+      'OpenSearch boundary response did not return an exact total',
+      { type: 'non_exact_total', reason: 'hits.total.relation was not eq', slot: slot },
+      { httpStatus: 502 }
+    );
+  }
+  if (Number(response.hits.total.value) !== response.hits.hits.length) {
+    throw createOpenSearchError(
+      'OPENSEARCH_QUERY_TRUNCATED',
+      'OpenSearch boundary response did not return every matching document',
+      {
+        type: 'truncated_boundary_hits',
+        reason: 'hits.total did not equal returned boundary hits',
+        slot: slot,
+        total: response.hits.total,
+        returned: response.hits.hits.length
+      },
+      { httpStatus: 413 }
+    );
+  }
+  if (response.hits.hits.length >= limit) {
+    throw createOpenSearchError(
+      'METRIC_DATA_BOUNDARY_LIMIT',
+      'Metric-data boundary query returned more documents than the expected maximum',
+      {
+        type: 'boundary_document_limit',
+        reason: 'Each metric ID is expected to contribute at most two boundary documents',
+        slot: slot,
+        expectedLimit: limit,
+        returned: response.hits.hits.length
+      },
+      { httpStatus: 422 }
+    );
+  }
+  return response.hits.hits;
+}
+
+function reduceMetricWindowResponses(responses, trackers, defaultAggregation) {
+  const first = trackers[0];
+  const useMaxMin = defaultAggregation === 'max' || defaultAggregation === 'min';
+  const windowDuration = first.end - first.begin + 1;
+  if (!Number.isSafeInteger(first.numMetricIds) || first.numMetricIds <= 0) {
+    throw createOpenSearchError(
+      'METRIC_DATA_DATA_QUALITY',
+      'Metric-data query has no metric IDs',
+      { type: 'empty_metric_id_set', reason: 'A metric label must contain at least one metric ID' },
+      { httpStatus: 422 }
+    );
+  }
+
+  let aggregateWeightedSum = 0;
+  const extremeValues = [];
+  const partialDocuments = new Map();
+
+  for (let chunkIndex = 0; chunkIndex < first.chunkCount; chunkIndex++) {
+    const aggregateSlot = chunkIndex * 2;
+    const boundarySlot = aggregateSlot + 1;
+    const aggregateTracker = trackers[aggregateSlot];
+    const boundaryTracker = trackers[boundarySlot];
+    if (
+      !aggregateTracker ||
+      aggregateTracker.kind !== 'aggregate' ||
+      aggregateTracker.chunkIndex !== chunkIndex ||
+      !boundaryTracker ||
+      boundaryTracker.kind !== 'boundary'
+    ) {
+      throw createOpenSearchError(
+        OPENSEARCH_UPSTREAM_MALFORMED,
+        'Metric-data response slots did not match their query trackers',
+        { type: 'response_slot_mismatch', reason: 'Expected alternating aggregate and boundary responses' },
+        { httpStatus: 502 }
+      );
+    }
+
+    const aggregateResponse = responses[aggregateSlot];
+    const boundaryResponse = responses[boundarySlot];
+    requireMetricDataResponse(aggregateResponse, 'aggregations', aggregateSlot);
+    requireMetricDataResponse(boundaryResponse, 'hits', boundarySlot);
+
+    if (useMaxMin) {
+      const extreme = aggregateResponseValue(aggregateResponse, defaultAggregation, aggregateSlot);
+      if (extreme !== null) extremeValues.push(extreme);
+    } else {
+      const weighted = aggregateResponseValue(aggregateResponse, defaultAggregation, aggregateSlot);
+      aggregateWeightedSum += weighted.weightedSum;
+    }
+
+    boundaryResponseDocuments(boundaryResponse, boundaryTracker.boundaryLimit, boundarySlot).forEach((hit) => {
+      const document = hit && hit._source && hit._source.metric_data;
+      if (!document || document.begin === undefined || document.end === undefined || document.value === undefined) {
+        throw createOpenSearchError(
+          OPENSEARCH_UPSTREAM_MALFORMED,
+          'OpenSearch boundary hit did not contain metric-data fields',
+          { type: 'missing_metric_data_fields', reason: 'expected begin, end, and value', slot: boundarySlot },
+          { httpStatus: 502 }
+        );
+      }
+      if (hit._id === undefined) {
+        throw createOpenSearchError(
+          OPENSEARCH_UPSTREAM_MALFORMED,
+          'OpenSearch boundary hit did not contain a document ID',
+          {
+            type: 'missing_document_id',
+            reason: 'A document ID is required for boundary deduplication',
+            slot: boundarySlot
+          },
+          { httpStatus: 502 }
+        );
+      }
+      partialDocuments.set(hit._id, {
+        begin: Number(document.begin),
+        end: Number(document.end),
+        value: Number(document.value)
       });
     });
-    delete responses[jsonArrIdx / 2];
-    delete jsonArrTracker[jsonArrIdx / 2];
-    jsonArrIdx += 2;
   }
 
-  var result;
+  let result;
   if (useMaxMin) {
-    var partialValues = Object.keys(partialDocs).map((id) => partialDocs[id].value);
-    if (defaultAggregation === 'max') {
-      var candidates = partialValues;
-      if (isDefined(aggExtreme) && aggExtreme !== null) candidates.push(aggExtreme);
-      result = candidates.length > 0 ? Math.max.apply(null, candidates) : 0;
-    } else {
-      var candidates = partialValues;
-      if (isDefined(aggExtreme) && aggExtreme !== null) candidates.push(aggExtreme);
-      result = candidates.length > 0 ? Math.min.apply(null, candidates) : 0;
-    }
+    partialDocuments.forEach((document) => extremeValues.push(document.value));
+    result = extremeValues.length > 0 ? Math[defaultAggregation].apply(null, extremeValues) : 0;
   } else {
-    Object.keys(partialDocs).forEach((id) => {
-      var docDuration = partialDocs[id].end - partialDocs[id].begin;
-      if (partialDocs[id].begin < thisBegin) {
-        docDuration -= thisBegin - partialDocs[id].begin;
+    let boundaryWeightedSum = 0;
+    partialDocuments.forEach((document) => {
+      let documentDuration = document.end - document.begin + 1;
+      if (document.begin < first.begin) documentDuration -= first.begin - document.begin;
+      if (document.end > first.end) documentDuration -= document.end - first.end;
+      if (documentDuration <= 0) {
+        throw createOpenSearchError(
+          'METRIC_DATA_DATA_QUALITY',
+          'Metric-data boundary document did not overlap its query window',
+          {
+            type: 'invalid_boundary_overlap',
+            reason: 'Clipped inclusive duration was not positive',
+            documentBegin: document.begin,
+            documentEnd: document.end,
+            windowBegin: first.begin,
+            windowEnd: first.end
+          },
+          { httpStatus: 422 }
+        );
       }
-      if (partialDocs[id].end > thisEnd) {
-        docDuration -= partialDocs[id].end - thisEnd;
-      }
-      var valueTimesWeight = partialDocs[id].value * docDuration;
-      sumValueTimesWeight += valueTimesWeight;
-      sumWeight += docDuration;
+      boundaryWeightedSum += document.value * documentDuration;
     });
-    result = (aggAvgTimesWeight + sumValueTimesWeight) / totalWeightTimesMetrics;
-    if (defaultAggregation !== 'avg') {
-      result *= numMetricIds;
-    }
+    result = (aggregateWeightedSum + boundaryWeightedSum) / (windowDuration * first.numMetricIds);
+    if (defaultAggregation !== 'avg') result *= first.numMetricIds;
   }
 
-  var dataSample = {};
-  dataSample.begin = thisBegin;
-  dataSample.end = thisEnd;
-  dataSample.value = result;
-  values.push(dataSample);
+  return { begin: first.begin, end: first.end, value: result };
+}
 
-  return jsonArrIdx;
-};
+function reduceMetricDataResponses(responses, trackers, defaultAggregation, valueSets) {
+  let index = 0;
+  while (index < trackers.length) {
+    const tracker = trackers[index];
+    if (!tracker || tracker.kind !== 'aggregate') {
+      throw createOpenSearchError(
+        OPENSEARCH_UPSTREAM_MALFORMED,
+        'Metric-data response processing began at a non-aggregate slot',
+        { type: 'response_slot_mismatch', reason: 'Expected an aggregate query tracker', slot: index },
+        { httpStatus: 502 }
+      );
+    }
+    const responseCount = tracker.chunkCount * 2;
+    const groupTrackers = trackers.slice(index, index + responseCount);
+    const groupResponses = responses.slice(index, index + responseCount);
+    if (groupTrackers.length !== responseCount || groupResponses.length !== responseCount) {
+      throw createOpenSearchError(
+        OPENSEARCH_UPSTREAM_MALFORMED,
+        'Metric-data response group was incomplete',
+        { type: 'incomplete_response_group', reason: 'Expected aggregate and boundary responses for every ID chunk' },
+        { httpStatus: 502 }
+      );
+    }
+    if (!valueSets[tracker.set]) valueSets[tracker.set] = {};
+    if (!valueSets[tracker.set][tracker.label]) valueSets[tracker.set][tracker.label] = [];
+    valueSets[tracker.set][tracker.label].push(
+      reduceMetricWindowResponses(groupResponses, groupTrackers, defaultAggregation)
+    );
+    index += responseCount;
+  }
+}
 
 // --------------------------------------------------------------------------------------------------------------
 // From a set of metric_desc ID's, return 1 or more values depending on resolution.
@@ -4090,15 +4507,13 @@ calcAvg = function (
 // metric_id in metricIds], and their respective (begin,end) are (0,500) and (501,2000),
 // then there are enough metric_data documents to compute the results.
 getMetricDataFromIdsSets = async function (instance, sets, metricGroupIdsByLabelSets, yearDotMonth) {
-  var responses = [];
-  var valueSets = [];
-  var jsonArrIdx = 0;
-  var totalLabels = 0;
-  var funcStart = Date.now();
-  for (var idx = 0; idx < metricGroupIdsByLabelSets.length; idx++) {
-    totalLabels += Object.keys(metricGroupIdsByLabelSets[idx]).length;
+  const valueSets = [];
+  let totalLabels = 0;
+  const funcStart = Date.now();
+  for (let index = 0; index < metricGroupIdsByLabelSets.length; index++) {
+    totalLabels += Object.keys(metricGroupIdsByLabelSets[index]).length;
   }
-  var resolution = sets[0] ? Number(sets[0].resolution) : 1;
+  const initialResolution = sets[0] ? Number(sets[0].resolution) : 1;
   console.log(
     '[' +
       new Date().toISOString() +
@@ -4107,29 +4522,22 @@ getMetricDataFromIdsSets = async function (instance, sets, metricGroupIdsByLabel
       ' set(s), ' +
       totalLabels +
       ' label(s), resolution=' +
-      resolution
+      initialResolution
   );
 
-  for (var idx = 0; idx < metricGroupIdsByLabelSets.length; idx++) {
-    var begin = Number(sets[idx].begin);
-    var end = Number(sets[idx].end);
-    var resolution = Number(sets[idx].resolution);
-    var duration = Math.floor((end - begin) / resolution);
-    const indexName = getIndexName('metric_data', instance, yearDotMonth);
-    const indexjson = '{"index": "' + indexName + '" }';
+  for (let setIndex = 0; setIndex < metricGroupIdsByLabelSets.length; setIndex++) {
+    const begin = Number(sets[setIndex].begin);
+    const end = Number(sets[setIndex].end);
+    const resolution = Number(sets[setIndex].resolution);
+    const duration = Math.floor((end - begin) / resolution);
+    const defaultAggregation = sets[setIndex].defaultAggregation || 'sum';
+    valueSets[setIndex] = {};
 
-    // Build time-range templates ONCE for all labels in this set.
-    // Each template has prefix/suffix pairs for the 4 query types,
-    // with __IDS__ as placeholder for the metric UUID list.
-    var defaultAggregation = sets[idx].defaultAggregation || 'sum';
-
-    // When native statistics are requested, use the reconstructed timeline for
-    // both the output series and the statistics. This avoids running the legacy
-    // resolution query and then fetching the same documents again for stats.
-    if (sets[idx].distributionStats) {
-      valueSets[idx] = { distributionStats: {} };
-      const nativeIndexName = getIndexName('metric_data', instance, yearDotMonth);
-      const sortedNativeLabels = Object.keys(metricGroupIdsByLabelSets[idx]).sort();
+    // Native statistics reconstruct one exact timeline and resample it, avoiding
+    // the legacy resolution-query path and a second fetch of the same documents.
+    if (sets[setIndex].distributionStats) {
+      valueSets[setIndex] = { distributionStats: {} };
+      const sortedNativeLabels = Object.keys(metricGroupIdsByLabelSets[setIndex]).sort();
       const nativeStatsConcurrency = 4;
       for (let nativeStart = 0; nativeStart < sortedNativeLabels.length; nativeStart += nativeStatsConcurrency) {
         const nativeLabels = sortedNativeLabels.slice(nativeStart, nativeStart + nativeStatsConcurrency);
@@ -4137,13 +4545,13 @@ getMetricDataFromIdsSets = async function (instance, sets, metricGroupIdsByLabel
           nativeLabels.map(async (label) => {
             const native = await getNativeMetricStats(
               instance,
-              metricGroupIdsByLabelSets[idx][label],
+              metricGroupIdsByLabelSets[setIndex][label],
               begin,
               end,
               defaultAggregation,
-              sets[idx].distributionStats,
+              sets[setIndex].distributionStats,
               yearDotMonth,
-              { includeTimeline: true, indexName: nativeIndexName }
+              { includeTimeline: true }
             );
             return {
               label: label,
@@ -4153,173 +4561,153 @@ getMetricDataFromIdsSets = async function (instance, sets, metricGroupIdsByLabel
           })
         );
         nativeResults.forEach((result) => {
-          valueSets[idx][result.label] = result.values;
-          valueSets[idx].distributionStats[result.label] = result.stats;
+          valueSets[setIndex][result.label] = result.values;
+          valueSets[setIndex].distributionStats[result.label] = result.stats;
         });
       }
       continue;
     }
 
-    var timeRangeTemplates = [];
-    var thisBegin = begin;
-    var thisEnd = begin + duration;
+    const timeRangeTemplates = [];
+    let thisBegin = begin;
+    let thisEnd = begin + duration;
     while (true) {
-      var filter =
-        '[{"range":{"metric_data.end":{"lte":"' +
-        thisEnd +
-        '"}}},{"range":{"metric_data.begin":{"gte":"' +
-        thisBegin +
-        '"}}},{"terms":{"metric_desc.metric_desc-uuid":__IDS__}}]';
-      var q1Agg;
-      if (defaultAggregation === 'max') {
-        q1Agg = '"aggs":{"metric_max":{"max":{"field":"metric_data.value"}}}';
-      } else if (defaultAggregation === 'min') {
-        q1Agg = '"aggs":{"metric_min":{"min":{"field":"metric_data.value"}}}';
-      } else {
-        q1Agg =
-          '"aggs":{"metric_avg":{"weighted_avg":{"value":{"field":"metric_data.value"},"weight":{"field":"metric_data.duration"}}}}';
-      }
+      const windowBegin = thisBegin;
+      const windowEnd = thisEnd;
+      const aggregateQuery = (metricIds) => {
+        const filters = [
+          { range: { 'metric_data.end': { lte: windowEnd } } },
+          { range: { 'metric_data.begin': { gte: windowBegin } } },
+          { terms: { 'metric_desc.metric_desc-uuid': metricIds } }
+        ];
+        let aggs;
+        if (defaultAggregation === 'max') {
+          aggs = { metric_max: { max: { field: 'metric_data.value' } } };
+        } else if (defaultAggregation === 'min') {
+          aggs = { metric_min: { min: { field: 'metric_data.value' } } };
+        } else {
+          aggs = {
+            metric_avg: {
+              weighted_avg: { value: { field: 'metric_data.value' }, weight: { field: 'metric_data.duration' } }
+            },
+            total_weight: { sum: { field: 'metric_data.duration' } }
+          };
+        }
+        return { size: 0, query: { bool: { filter: filters } }, aggs: aggs };
+      };
+
+      // One boundary search returns documents that overlap the window and cross
+      // either boundary. Replacing the two former end/begin searches avoids both
+      // duplicate work for a document spanning both boundaries and the very large
+      // fixed top-hits collector used by the old bigQuerySize requests.
+      const boundaryQuery = (metricIds) => {
+        const boundaryLimit = metricIds.length * 2 + 1;
+        return {
+          size: boundaryLimit,
+          track_total_hits: boundaryLimit,
+          _source: ['metric_data.begin', 'metric_data.end', 'metric_data.value'],
+          query: {
+            bool: {
+              filter: [
+                { range: { 'metric_data.end': { gte: windowBegin } } },
+                { range: { 'metric_data.begin': { lte: windowEnd } } },
+                { terms: { 'metric_desc.metric_desc-uuid': metricIds } },
+                {
+                  bool: {
+                    should: [
+                      { range: { 'metric_data.begin': { lt: windowBegin } } },
+                      { range: { 'metric_data.end': { gt: windowEnd } } }
+                    ],
+                    minimum_should_match: 1
+                  }
+                }
+              ]
+            }
+          }
+        };
+      };
+
       timeRangeTemplates.push({
         thisBegin: thisBegin,
         thisEnd: thisEnd,
-        q1: '{"size":0,"query":{"bool":{"filter":' + filter + '}},' + q1Agg + '}',
-        q2:
-          '{"size":0,"query":{"bool":{"filter":' +
-          filter +
-          '}},"aggs":{"total_weight":{"sum":{"field":"metric_data.duration"}}}}',
-        q3:
-          '{"size":' +
-          bigQuerySize +
-          ',"_source":["metric_data.begin","metric_data.end","metric_data.value"],"query":{"bool":{"filter":[{"range":{"metric_data.end":{"gt":"' +
-          thisEnd +
-          '"}}},{"range":{"metric_data.begin":{"lte":"' +
-          thisEnd +
-          '"}}},{"terms":{"metric_desc.metric_desc-uuid":__IDS__}}]}}}',
-        q4:
-          '{"size":' +
-          bigQuerySize +
-          ',"_source":["metric_data.begin","metric_data.end","metric_data.value"],"query":{"bool":{"filter":[{"range":{"metric_data.end":{"gte":' +
-          thisBegin +
-          '}}},{"range":{"metric_data.begin":{"lt":' +
-          thisBegin +
-          '}}},{"terms":{"metric_desc.metric_desc-uuid":__IDS__}}]}}}'
+        aggregateQuery: aggregateQuery,
+        boundaryQuery: boundaryQuery
       });
       thisBegin = thisEnd + 1;
       thisEnd += duration + 1;
       if (thisEnd > end) thisEnd = end;
       if (thisBegin > thisEnd) break;
     }
-    //console.log templates for set ' + idx);
 
-    const sortedKeys = Object.keys(metricGroupIdsByLabelSets[idx]).sort();
-    var jsonArr = [];
-    var jsonArrTracker = [];
-    var flushLabelsEvery = 10; // Flush to OpenSearch every N labels
+    const sortedKeys = Object.keys(metricGroupIdsByLabelSets[setIndex]).sort();
+    let jsonArr = [];
+    let jsonArrTracker = [];
+    const flushLabelsEvery = positiveIntegerOption('CDM_METRIC_DATA_LABEL_BATCH_SIZE', 10);
 
-    for (var k = 0; k < sortedKeys.length; k++) {
-      const label = sortedKeys[k];
-      var metricIds = metricGroupIdsByLabelSets[idx][label];
-      var metricIdsStr = metricIds.length === 0 ? '[]' : '["' + metricIds.join('","') + '"]';
-      var labelStart = Date.now();
+    for (let labelIndex = 0; labelIndex < sortedKeys.length; labelIndex++) {
+      const label = sortedKeys[labelIndex];
+      const metricIds = metricGroupIdsByLabelSets[setIndex][label];
+      const chunks = metricIdChunks(metricIds);
 
-      // For each time window, substitute the UUID list into the templates
-      for (var t = 0; t < timeRangeTemplates.length; t++) {
-        var tmpl = timeRangeTemplates[t];
-        jsonArr.push(indexjson, tmpl.q1.replace('__IDS__', metricIdsStr));
-        jsonArrTracker.push({
-          label: label,
-          set: idx,
-          begin: tmpl.thisBegin,
-          end: tmpl.thisEnd,
-          numMetricIds: metricIds.length
+      for (let templateIndex = 0; templateIndex < timeRangeTemplates.length; templateIndex++) {
+        const template = timeRangeTemplates[templateIndex];
+        chunks.forEach((metricIdChunk, chunkIndex) => {
+          const boundaryLimit = metricIdChunk.length * 2 + 1;
+          jsonArr.push('{}', JSON.stringify(template.aggregateQuery(metricIdChunk)));
+          jsonArrTracker.push({
+            kind: 'aggregate',
+            label: label,
+            set: setIndex,
+            begin: template.thisBegin,
+            end: template.thisEnd,
+            numMetricIds: metricIds.length,
+            chunkCount: chunks.length,
+            chunkIndex: chunkIndex,
+            boundaryLimit: boundaryLimit
+          });
+          jsonArr.push('{}', JSON.stringify(template.boundaryQuery(metricIdChunk)));
+          jsonArrTracker.push({
+            kind: 'boundary',
+            label: label,
+            set: setIndex,
+            begin: template.thisBegin,
+            end: template.thisEnd,
+            numMetricIds: metricIds.length,
+            chunkCount: chunks.length,
+            chunkIndex: chunkIndex,
+            boundaryLimit: boundaryLimit
+          });
         });
-        jsonArr.push(indexjson, tmpl.q2.replace('__IDS__', metricIdsStr));
-        jsonArrTracker.push({});
-
-        // Boundary queries — chunk metricIds if > 10000
-        var chunkSize = 10000;
-        for (var ci = 0; ci < metricIds.length; ci += chunkSize) {
-          var slicedIdsStr =
-            ci === 0 && metricIds.length <= chunkSize
-              ? metricIdsStr
-              : '["' + metricIds.slice(ci, ci + chunkSize).join('","') + '"]';
-          jsonArr.push(indexjson, tmpl.q3.replace('__IDS__', slicedIdsStr));
-          jsonArrTracker.push({});
-          jsonArr.push(indexjson, tmpl.q4.replace('__IDS__', slicedIdsStr));
-          jsonArrTracker.push({});
-        }
       }
 
-      const lastLabelInSet = k + 1 >= sortedKeys.length;
-      const lastPass = idx + 1 >= metricGroupIdsByLabelSets.length && lastLabelInSet;
-      var shouldFlush = lastLabelInSet || (k + 1) % flushLabelsEvery === 0;
-
+      const lastLabelInSet = labelIndex + 1 >= sortedKeys.length;
+      const shouldFlush = lastLabelInSet || (labelIndex + 1) % flushLabelsEvery === 0;
       if (shouldFlush && jsonArr.length > 0) {
-        var esStart = Date.now();
-        //console.log ' + jsonArr.length + ' entries (' + (k+1) + '/' + sortedKeys.length + ' labels) to OpenSearch');
-        var theseResponses = await esJsonArrRequest(instance, 'metric_data', '/_msearch', jsonArr, yearDotMonth);
-        //console.log ' + theseResponses.length + ' responses in ' + (Date.now()-esStart) + 'ms');
-        responses.push(...theseResponses);
-
-        // Process responses
-        var calcStart = Date.now();
-        //console.log Before calcAvg loop: jsonArrIdx=' + jsonArrIdx + ', responses.length=' + responses.length + ', jsonArrTracker.length=' + jsonArrTracker.length);
-        while (jsonArrIdx < responses.length * 2) {
-          var trackerIdx = jsonArrIdx / 2;
-          var tracker = jsonArrTracker[trackerIdx];
-          if (!tracker || tracker.label === undefined) {
-            jsonArrIdx += 2;
-            continue;
-          }
-          var setIdx = tracker.set;
-          var trackerLabel = tracker.label;
-          if (!valueSets[setIdx]) valueSets[setIdx] = {};
-          if (!valueSets[setIdx][trackerLabel]) valueSets[setIdx][trackerLabel] = [];
-          var prevIdx = jsonArrIdx;
-          jsonArrIdx = calcAvg(
-            tracker.begin,
-            tracker.end,
-            responses,
-            jsonArrIdx,
-            jsonArrTracker,
-            tracker.numMetricIds,
-            defaultAggregation,
-            valueSets[setIdx][trackerLabel]
-          );
-          console.log(
-            '[' +
-              new Date().toISOString() +
-              '] [DEBUG] calcAvg: label="' +
-              trackerLabel +
-              '", set=' +
-              setIdx +
-              ', jsonArrIdx ' +
-              prevIdx +
-              '->' +
-              jsonArrIdx +
-              ', values=' +
-              valueSets[setIdx][trackerLabel].length
-          );
-        }
-        //console.log in ' + (Date.now()-calcStart) + 'ms');
-
+        const esStart = Date.now();
+        const responses = await esJsonArrRequest(instance, 'metric_data', '/_msearch', jsonArr, yearDotMonth);
+        reduceMetricDataResponses(responses, jsonArrTracker, defaultAggregation, valueSets);
+        console.log(
+          '[' +
+            new Date().toISOString() +
+            '] [PERF] metric-data batch: labels=' +
+            Math.min(flushLabelsEvery, labelIndex + 1) +
+            ', child-searches=' +
+            responses.length +
+            ', elapsed=' +
+            (Date.now() - esStart) +
+            'ms'
+        );
         jsonArr = [];
         jsonArrTracker = [];
-        responses = [];
-        jsonArrIdx = 0;
       }
-
-      //if (k === 0 || lastPass || (Date.now() - labelStart > 500)) {
-      //  console.log('[' + new Date().toISOString() + '] [PERF] label ' + (k+1) + '/' + sortedKeys.length + ' "' + label + '" took ' + (Date.now() - labelStart) + 'ms');
-      //}
     }
   }
+
   console.log(
     '[' + new Date().toISOString() + '] [PERF] getMetricDataFromIdsSets total: ' + (Date.now() - funcStart) + 'ms'
   );
   return valueSets;
 };
-
 exports.getMetricDataFromIdsSets = getMetricDataFromIdsSets;
 
 // Stream the documents needed to reconstruct one native aggregate timeline.
