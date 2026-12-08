@@ -580,6 +580,46 @@ keyed by metric label, with an array of `{ begin, end, value }` time windows per
 label, plus `usedBreakouts`, `remainingBreakouts`, `valueSeriesLabelDecoder`, and
 optional `distributionStats`.
 
+Failed metric-data queries return a structured JSON error:
+
+- `code`: stable machine-readable error identifier.
+- `error`: human-readable error message.
+- `details`: optional object containing sanitized OpenSearch diagnostics.
+- `recoveryHint`: optional actionable recovery guidance.
+
+Client-visible `details` never contain internal OpenSearch URLs or raw upstream
+response bodies; those diagnostics remain in the CDM server log. When a retry
+delay is available, the response also includes a `Retry-After` header.
+
+| HTTP status | Error codes |
+| --- | --- |
+| 400 | `UNKNOWN_FIELDS`, `INVALID_AGGREGATION`, `INVALID_DISTRIBUTION_STATS`, `MISSING_RUN_OR_PERIOD`, `INCOMPATIBLE_AGGREGATION` |
+| 404 | `RUN_NOT_FOUND`, `PERIOD_NOT_FOUND` |
+| 413 | `METRIC_DESCRIPTOR_LIMIT`, `METRIC_ID_LIMIT`, `OPENSEARCH_QUERY_TRUNCATED`, `NATIVE_STATS_LIMIT` |
+| 422 | `METRIC_DATA_BOUNDARY_LIMIT`, `METRIC_DATA_DATA_QUALITY`, `NATIVE_STATS_DATA_QUALITY` |
+| 429 | `OPENSEARCH_CIRCUIT_BREAKER`, `OPENSEARCH_REJECTED_EXECUTION` |
+| 500 | `OPENSEARCH_CONFIG`, `METRIC_DESCRIPTOR_CONFIG`, `NATIVE_STATS_CONFIG`, `METRIC_QUERY_FAILED`, `INTERNAL_ERROR` |
+| 501 | `NATIVE_STATS_PIT_UNSUPPORTED` |
+| 502 | `OPENSEARCH_QUERY_FAILED`, `OPENSEARCH_TRANSPORT`, `OPENSEARCH_UPSTREAM_MALFORMED`, `METRIC_DESCRIPTOR_INVALID_RESPONSE` |
+| 503 | `NO_INSTANCES` |
+| 504 | `OPENSEARCH_SEARCH_TIMEOUT` |
+
+For example, an OpenSearch parent circuit-breaker rejection returns HTTP 429:
+
+```json
+{
+  "code": "OPENSEARCH_CIRCUIT_BREAKER",
+  "error": "OpenSearch metric query failed: [parent] Data too large",
+  "details": {
+    "openSearchStatus": 429,
+    "topLevelType": "search_phase_execution_exception",
+    "rootCauseType": "circuit_breaking_exception",
+    "durability": "TRANSIENT"
+  },
+  "recoveryHint": "OpenSearch heap pressure prevented the query. Retry after heap usage decreases, reduce breakout cardinality, or lower CDM metric-data query concurrency."
+}
+```
+
 Sorting, top-N, percentages, and rendering are client-side operations. Sending
 `sort`, `sort-order`, `top`, `percent-of-total`, or `output-format` in the REST
 request body returns HTTP 400 with code `UNKNOWN_FIELDS`. Formatting controls
